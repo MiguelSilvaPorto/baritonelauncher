@@ -1,7 +1,7 @@
 //! Editor de schematic (estilo WorldEdit) — ver `docs/SPEC.md`, seção "Como
 //! isso vira o editor estilo WorldEdit".
 //!
-//! O frontend mantém a camada de edição (o que o usuário pintou/apagou) e
+//! O editor mantém a camada de edição (o que o usuário pintou/apagou) e
 //! manda ela inteira em `schematic_apply`; o diff contra o `WorldCache` real
 //! acontece **aqui**, que é a única fonte de verdade do que já existe no
 //! mundo. O que sobra vira instruções `Mine`/`Build` na fila.
@@ -16,7 +16,7 @@ use crate::world_cache::{BlockPos, WorldCache};
 use serde::{Deserialize, Serialize};
 
 /// Uma edição da camada de pintura do editor: `block = None` = quebrar (vira
-/// ar); `Some(nome)` = colocar esse bloco. Vem do frontend via
+/// ar); `Some(nome)` = colocar esse bloco. Vem do editor via
 /// `schematic_apply`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct BlockEdit {

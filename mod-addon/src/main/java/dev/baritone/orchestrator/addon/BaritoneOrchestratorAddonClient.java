@@ -86,15 +86,15 @@ import java.util.zip.Deflater;
  * the Baritone API (proving the {@code baritone.api} dependency resolves and
  * works at runtime, not just at compile time) and streams them as
  * newline-delimited JSON to the Rust app's local socket. Protocol is
- * documented in {@code src-tauri/src/addon_socket.rs} (Rust side) and
- * {@code mod-addon/README.md}.
+ * documented in {@code crates/core/src/addon_socket.rs} (Rust side) and
+ * {@code docs/PROTOCOL.md}.
  *
  * <p>Besides vitals/position it also streams the <b>whole chunk</b> when the
  * client loads one ({@code chunk_voxels}): every non-empty 16×16×16 section
  * serialized as palette + indices, plus the per-column biome tints (grass,
  * foliage and water colors resolved with the client's own
  * {@link BiomeColors}), deflated and base64. See
- * {@code src-tauri/src/world_cache.rs} for the exact binary layout. This is
+ * {@code crates/core/src/world_cache.rs} for the exact binary layout. This is
  * still intentionally small — block updates after load, chest contents and
  * threat detection are not sent yet (see {@code docs/CHANGELOG.md}).
  */
@@ -116,7 +116,7 @@ public class BaritoneOrchestratorAddonClient {
             "{\"type\":\"hello\",\"addon_version\":\"0.1.0\",\"baritone_version\":\"1.20.0\",\"mc_version\":\"26.3\"}";
 
     // Layout do payload binário de `chunk_voxels` — precisa bater com
-    // `decode_voxels` em src-tauri/src/world_cache.rs (formato 5):
+    // `decode_voxels` em crates/core/src/world_cache.rs (formato 5):
     //   u8 versão | u8 nº de seções
     //   por seção: i8 Y da seção | u16 tamanho da paleta
     //              por entrada: u16 tamanho do nome | bytes UTF-8 | u8 flags |

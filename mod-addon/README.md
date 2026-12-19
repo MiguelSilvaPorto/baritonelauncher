@@ -1,8 +1,8 @@
 # Addon Java — Baritone Orchestrator Addon
 
 Projeto NeoForge real (scaffold do [MDK oficial `NeoForgeMDKs/MDK-26.3-ModDevGradle`](https://github.com/NeoForgeMDKs/MDK-26.3-ModDevGradle))
-que faz a ponte entre o Baritone (rodando dentro do Minecraft) e o app Rust/Tauri
-deste repositório. Ver `docs/SPEC.md`, seção "Arquitetura", pro desenho completo
+que faz a ponte entre o Baritone (rodando dentro do Minecraft) e o app Rust nativo
+deste repositório (`crates/core` + `crates/app`). Ver `docs/SPEC.md`, seção "Arquitetura", pro desenho completo
 — este README documenta o que **existe de verdade** hoje vs. o que ainda falta.
 
 ## O que já funciona
@@ -59,12 +59,10 @@ Código: `src/main/java/dev/baritone/orchestrator/addon/`
 
 ## O que ainda não existe
 
-- **Atualização de blocos depois do load** — `chunk_voxels` é um snapshot do momento em que o chunk
-  carregou. O bot minerando/colocando bloco não reenvia nada, então o viewer fica desatualizado
-  naquele pedaço até o chunk ser recarregado.
-- **Propriedades de blockstate** — o payload manda só o nome do bloco (`oak_stairs`), não o estado
-  (`oak_stairs[facing=north,half=bottom]`); escada, laje e cerca aparecem como cubo cheio no viewer.
-- Índice de baús (`StorageIndex`).
+- **Atualização de blocos e propriedades de blockstate** — `chunk_voxels` é um snapshot do momento
+  em que o chunk carregou (blocos minerados/colocados depois não são reenviados até o chunk
+  recarregar), e o payload manda o nome do bloco mais as propriedades do blockstate só quando o
+  modelo é resolvido no client; o índice de baús (`StorageIndex`) ainda não recebe dados.
 - `SurvivalProcess` (reagir às ameaças — a varredura de mobs já existe, ver
   acima — e a simulação de `ContainerScreen` pra crafting/fundição) — tudo
   isso ainda é só o que está descrito em `docs/SPEC.md`.
@@ -76,7 +74,7 @@ Código: `src/main/java/dev/baritone/orchestrator/addon/`
 
 ## Protocolo do socket (v0)
 
-Documentado por completo em `src-tauri/src/addon_socket.rs` (lado Rust) — resumo:
+Documentado por completo em `crates/core/src/addon_socket.rs` (lado Rust) — resumo:
 
 **Duas versões diferentes, não confundir:** "v0" é o **protocolo** (transporte, framing e o conjunto
 de mensagens, ainda o recorte mínimo deliberado do spec); "formato 3" é só o **payload binário** do

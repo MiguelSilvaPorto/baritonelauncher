@@ -1,9 +1,7 @@
 //! CPU chunk meshing for the wgpu viewer: decodes the real chunk voxels
 //! (palette + indices + light + biome tints) and emits quads into per-bucket
-//! vertex/index buffers. Port of the meshing path in the legacy
-//! `src/viewer3d.ts` (`buildChunkMesh`, `pushQuadFlat`, `meshFluidFace`,
-//! `meshModel`), keeping the game's face culling, smooth lighting, biome
-//! tints and baked block models.
+//! vertex/index buffers with the game's face culling, smooth lighting, biome
+//! tints, fluid geometry and baked block models.
 
 use crate::block_models::{parse_props, resolve_model_geometries, DecodedBlockModels};
 use crate::palette::{face_rect, BlockFace};
@@ -69,7 +67,7 @@ pub struct FaceDef {
     pub v_dir: [f32; 3],
 }
 
-/// Face order matches the legacy viewer (`FACES`): +X, -X, +Y, -Y, +Z, -Z.
+/// Face order used by the viewer: +X, -X, +Y, -Y, +Z, -Z.
 pub const FACES: [FaceDef; 6] = [
     FaceDef {
         kind: FaceKind::Side,
@@ -1001,7 +999,7 @@ pub fn entry_at_chunks(
 }
 
 /// Voxel DDA (Amanatides & Woo) over the decoded chunks; unknown columns are
-/// skipped instead of aborting (mirrors the legacy `pickBlock`).
+/// skipped instead of aborting (so picking works away from loaded columns).
 pub fn pick_block(
     chunks: &HashMap<ChunkPos, ChunkData>,
     origin: [f32; 3],

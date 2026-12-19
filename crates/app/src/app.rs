@@ -467,8 +467,8 @@ impl App {
             self.pending_chunks.clear();
             self.framed_offline = false;
             // A new connection retries the atlas/models (e.g. the player
-            // installed the client jar in the meantime), like the legacy
-            // viewer's `clear()` did.
+            // installed the client jar in the meantime), like `viewer.clear()`
+            // does.
             if self.atlas.is_none() {
                 self.atlas_failed = None;
             }

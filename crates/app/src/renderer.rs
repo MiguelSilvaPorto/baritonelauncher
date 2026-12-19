@@ -326,8 +326,8 @@ struct OrbitCamera {
 
 impl Default for OrbitCamera {
     fn default() -> Self {
-        // Same initial framing as the legacy viewer: camera at (40,45,40)
-        // looking at the orbit target on the ground plane.
+        // Initial framing: camera at (40,45,40) looking at the orbit target on
+        // the ground plane.
         let offset = Vec3::new(40.0, 45.0, 40.0);
         let distance = offset.length();
         let pitch = (offset.y / distance).asin();
@@ -1169,7 +1169,7 @@ impl Viewer {
 
     /// Projected labels for the mobs currently in the viewer state (name,
     /// distance/health and projected anchor above the hitbox). Drawn by the
-    /// egui frontend; mobs behind the camera are omitted.
+    /// UI; mobs behind the camera are omitted.
     pub fn mob_labels(&self) -> Vec<MobLabel> {
         let mut labels = Vec::new();
         for marker in self.mob_markers.values() {
@@ -2061,9 +2061,9 @@ impl Viewer {
             }
         }
 
-        // Interpolate the mob markers toward the latest snapshot (same
-        // exponential follow as the legacy viewer, snap on teleports) and
-        // advance their 20 Hz walk cycles + body yaw.
+        // Interpolate the mob markers toward the latest snapshot (exponential
+        // follow, snap on teleports) and advance their 20 Hz walk cycles +
+        // body yaw.
         let mob_step = 1.0 - (-MOB_FOLLOW_RATE * dt).exp();
         for marker in self.mob_markers.values_mut() {
             if marker.position.distance(marker.target) > MOB_TELEPORT_DISTANCE {

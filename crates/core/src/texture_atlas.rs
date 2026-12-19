@@ -3,9 +3,9 @@
 //! **Nunca baixa nem empacota nada da Mojang.** Lê só o `.jar` do client que
 //! o usuário já tem instalado localmente (mesmo layout do launcher oficial:
 //! `~/.minecraft/versions/<versão>/<versão>.jar`, o que o instalador do
-//! NeoForge/Mojang já usa — ver `mod-addon/README.md`, "Ambiente já
-//! instalado"). O atlas gerado fica cacheado em `src-tauri/.cache/`
-//! (gitignored — texturas da Mojang não podem ir pro repositório público).
+//! NeoForge/Mojang já usa - ver `mod-addon/README.md`, "Ambiente já
+//! instalado"). O atlas gerado fica cacheado em `crates/core/.cache/`
+//! (gitignored - texturas da Mojang não podem ir pro repositório público).
 //!
 //! v0 deliberadamente simples: um tile 16×16 por textura, empacotado num
 //! grid uniforme (não é bin-packing real, mas com tiles todos do mesmo
@@ -36,12 +36,12 @@ use std::path::{Path, PathBuf};
 
 const TILE_SIZE: u32 = 16;
 
-/// Textura das nuvens no jar do client — o viewer monta o layer de nuvens a
-/// partir dela (ver `viewer3d.ts`, `buildClouds`).
+/// Textura das nuvens no jar do client - o viewer monta o layer de nuvens a
+/// partir dela (ver `crates/app/src/renderer.rs`, `build_clouds`).
 const CLOUDS_JAR_ENTRY: &str = "assets/minecraft/textures/environment/clouds.png";
 
 /// Folga em volta de cada tile no atlas, preenchida replicando a borda do
-/// próprio tile. Com mipmaps ligados no viewer (ver `viewer3d.ts`), os níveis
+/// próprio tile. Com mipmaps ligados no viewer (ver `crates/app/src/renderer.rs`), os níveis
 /// menores misturam texels vizinhos — sem folga, eles misturam o tile do
 /// lado e o terreno ganha uma grade visível de longe. 8px cobrem até o nível
 /// em que o bloco inteiro vira um texel, mantendo o mip centrado no tile.
@@ -70,13 +70,13 @@ pub struct UvRect {
 
 #[derive(Debug, Serialize)]
 pub struct TextureAtlas {
-    /// PNG do atlas como data URL — simples de consumir no frontend sem
-    /// precisar de um protocolo de asset customizado do Tauri.
+    /// PNG do atlas como data URL - consumido direto pelo app nativo sem
+    /// precisar de um protocolo de asset customizado.
     pub image_data_url: String,
     /// Nome da textura (ex: `"grass_block_top"`) -> retângulo UV normalizado (0..1).
     pub textures: HashMap<String, UvRect>,
     /// `textures/environment/clouds.png` do jar local como data URL — é a
-    /// textura das nuvens vanilla (ver `viewer3d.ts`, `buildClouds`). `None`
+    /// textura das nuvens vanilla (ver `crates/app/src/renderer.rs`, `build_clouds`). `None`
     /// quando nem o cache nem o jar têm o arquivo; nesse caso o viewer
     /// simplesmente não desenha nuvens.
     pub cloud_data_url: Option<String>,
@@ -145,7 +145,7 @@ fn load_or_extract_clouds(mc_version: &str) -> Option<String> {
 }
 
 /// Diretórios do jar com as texturas de entidade que o viewer desenha (ver
-/// `entity_models.ts`): os modelos de mob suportados. Extrair o diretório
+/// `crates/app/src/models.rs`): os modelos de mob suportados. Extrair o diretório
 /// inteiro (e não uma lista fixa de arquivos) cobre as variantes que o jogo
 /// tem hoje — zumbi/afogado/husk, esqueleto/errante/wither, vaca/porco/galinha
 /// e o bebê de cada um — sem o app precisar de uma tabela de nomes própria.
@@ -174,7 +174,7 @@ fn entity_textures_cache_path(mc_version: &str) -> PathBuf {
 /// `textures/` no jar (ex: `entity/cow/cow_temperate.png`). Mesma regra do
 /// atlas de blocos: lê só o jar local do usuário e cacheia fora do git —
 /// nunca baixa nada da Mojang. O viewer mapeia tipo de mob → textura
-/// (`entity_models.ts`).
+/// (`crates/app/src/models.rs`).
 pub fn build_or_load_entity_textures(mc_version: &str) -> Result<HashMap<String, String>, String> {
     let cache = entity_textures_cache_path(mc_version);
     if let Ok(json) = std::fs::read_to_string(&cache) {

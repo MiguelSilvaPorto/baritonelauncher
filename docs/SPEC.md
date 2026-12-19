@@ -2,7 +2,7 @@
 
 ## O que é
 
-App desktop (Rust/Tauri) que transforma o Baritone — mod de pathfinding do Minecraft — de uma ferramenta controlada por comando de chat em um sistema orquestrado externamente, com:
+App desktop (Rust puro, `egui`/`eframe` + `wgpu`) que transforma o Baritone — mod de pathfinding do Minecraft — de uma ferramenta controlada por comando de chat em um sistema orquestrado externamente, com:
 
 - **Visualização 3D própria** do mundo que o bot já explorou, renderizada fora do jogo (o client do Minecraft roda no mínimo gráfico possível, só como motor de física/rede/pathing)
 - **Fila de instruções** que o bot executa em sequência/prioridade (explorar, minerar, construir, buscar item em baú)
@@ -27,7 +27,7 @@ Prior art parcial existe (SkyNet controla bots via WebSocket; prismarine-viewer 
 ```
 Minecraft (Baritone, mod já pronto)
         ↓ consumido via IBaritone
-Addon Java (seu mod — o "cérebro ponte")             App Rust/Tauri
+Addon Java (seu mod — o "cérebro ponte")             App Rust nativo (crates/core + crates/app)
 ├─ chama baritone.api (pathing, build, explore)       ├─ WorldCache (voxels esparsos, por chunk)
 ├─ implementa processos próprios (Survival, etc.)     ├─ StorageIndex (baús: posição → conteúdo)
 ├─ escuta eventos de chunk/bloco/baú             ←──→ ├─ Renderer (wgpu, greedy meshing, dirty-flag)

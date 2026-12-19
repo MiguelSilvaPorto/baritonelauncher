@@ -1,7 +1,7 @@
 //! Atlas decoding, block icon extraction and the palette block list. The
 //! palette is derived from the real atlas texture names while there is no
-//! `minecraft-data` block registry — the same honest approximation the old
-//! frontend used.
+//! `minecraft-data` block registry - the same honest approximation the
+//! palette has always used.
 
 use baritone_orchestrator_core::texture_atlas::{TextureAtlas, UvRect, WHITE_TILE_NAME};
 use base64::Engine;

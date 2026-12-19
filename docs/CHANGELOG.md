@@ -85,6 +85,19 @@ Notable user-facing changes to **Baritone Orchestrator** are documented here. Th
   regras do fluxo estão na seção 9 do `AGENTS.md`/`CLAUDE.md` e o hook de auto-reserva do Claude Code
   em `.claude/settings.json`.
 
+### Removed
+
+- **Casca legada TypeScript/Tauri removida (etapa 5 — app 100% Rust de ponta a ponta)**: saíram
+  do repositório `src/`, `src-tauri/`, `index.html`, `package.json`, `package-lock.json`,
+  `tsconfig.json`, `vite.config.ts`, `public/` e o script Linux da casca Tauri; o workspace Cargo
+  não exclui mais `src-tauri` e o `.gitignore` ficou só com artefatos Rust, caches de assets
+  (`crates/core/.cache/`) e build do addon Java. O app continua construindo, testando e rodando só
+  com Cargo (`cargo run -p baritone-orchestrator`), sem Node/npm/Vite, WebView ou JavaScript; a
+  documentação (`README.md`, `AGENTS.md`/`CLAUDE.md`, `docs/README.md`, `docs/PROTOCOL.md`,
+  `docs/CONFIG.md`, `docs/SPEC.md`, `mod-addon/README.md` e comentários dos crates) foi atualizada
+  para a arquitetura final (`crates/core` + `crates/app` + addon Java), com os gaps reais mantidos
+  explícitos.
+
 ### Fixed
 
 - **`scripts/agents finish` deixava o worktree para trás no Windows quando rodado de dentro dele**:

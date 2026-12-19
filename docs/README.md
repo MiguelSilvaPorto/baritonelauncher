@@ -21,7 +21,7 @@
 ## Histórico
 
 - [`mockup-visao-principal.html`](mockup-visao-principal.html) — mockup original da UI (referência
-  visual; não é documentação técnica).
+  visual; não é documentação técnica nem parte do app).
 
 ## Documentação oficial das dependências
 
@@ -31,7 +31,6 @@
 - **NeoForge** — <https://neoforged.net/> · docs: <https://docs.neoforged.net/> (o scaffold veio do MDK
   oficial `NeoForgeMDKs/MDK-26.3-ModDevGradle`).
 - **ModDevGradle** — <https://github.com/neoforged/ModDevGradle>
-- **Tauri 2** — <https://v2.tauri.app/>
-- **Three.js** — <https://threejs.org/docs/>
+- **egui/eframe** — <https://github.com/emilk/egui> · **wgpu** — <https://wgpu.rs/>
 - **minecraft-data** — <https://github.com/PrismarineJS/minecraft-data> (ingestão ainda não
   implementada; ver "O que falta" no README).

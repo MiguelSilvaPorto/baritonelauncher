@@ -79,8 +79,8 @@ static NEXT_INSTRUCTION_ID: AtomicU64 = AtomicU64::new(1);
 const MIN_EXPLORE_RADIUS: u32 = 16;
 const MAX_EXPLORE_RADIUS: u32 = 5000;
 
-/// Identifier used for the app data directory (same layout the Tauri shell
-/// used, so existing `world.log`/`settings.json` files keep being found).
+/// Identifier used for the app data directory (kept stable so existing
+/// `world.log`/`settings.json` files keep being found).
 pub const APP_IDENTIFIER: &str = "dev.baritone.orchestrator";
 
 /// Periodic interval for persisting the small `world.json` metadata.

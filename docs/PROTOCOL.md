@@ -1,7 +1,7 @@
 # Protocolo do socket local — app ↔ addon
 
-Referência canônica do canal entre o app Rust/Tauri e o addon Java. O código continua sendo a fonte
-da verdade (`src-tauri/src/addon_socket.rs` do lado Rust,
+Referência canônica do canal entre o app Rust nativo (`crates/core` + `crates/app`) e o addon Java.
+O código continua sendo a fonte da verdade (`crates/core/src/addon_socket.rs` do lado Rust,
 `mod-addon/src/main/java/dev/baritone/orchestrator/addon/BaritoneOrchestratorAddonClient.java` do lado
 Java); este documento existe pra não precisar caçar mensagem por mensagem no código.
 
@@ -115,6 +115,6 @@ se tem_tints:
   de uma lista de nomes de bloco pra fazer face culling.
 - Os **tints** são resolvidos pelo addon com o `BiomeColors` do próprio client, amostrados no bloco
   do topo de cada coluna (bloco subterrâneo usa o bioma da superfície). São opcionais: sem eles o
-  viewer cai nas cores fixas aproximadas — ver `GRASS_TINT` em `viewer3d.ts`.
-- O mesmo formato é reusado pelo cache em disco (`world.cache`, ver `world_store.rs`), então o
-  `encode_voxels`/`decode_voxels` é um só pra socket, IPC e disco.
+  viewer cai nas cores fixas aproximadas - ver o fallback em `crates/app/src/mesher.rs`.
+- O mesmo formato é reusado pelo cache em disco (`world.log`, ver `world_store.rs`), então o
+  `encode_voxels`/`decode_voxels` é um só pra socket e disco.

@@ -13,7 +13,7 @@
 //! junto com a exploração.
 //!
 //! A mesma codificação binária trafega do addon pro Rust e do Rust pro
-//! frontend (`encode_voxels`/`decode_voxels`) — um formato só, documentado em
+//! addon (`encode_voxels`/`decode_voxels`) - um formato só, documentado em
 //! `mod-addon/README.md`.
 
 use serde::{Deserialize, Serialize};
@@ -306,8 +306,8 @@ impl WorldCache {
         self.touch(pos);
     }
 
-    /// Payload binário de um chunk pro frontend (mesmo formato do addon, ver
-    /// `encode_voxels`). Vazio se o chunk não existe — o viewer trata isso
+    /// Payload binário de um chunk pro viewer (mesmo formato do addon, ver
+    /// `encode_voxels`). Vazio se o chunk não existe - o viewer trata isso
     /// como "ainda não pronto", não como chunk vazio. Chunk fora do set de
     /// trabalho é lido do log e devolvido sem inflar a memória.
     pub fn chunk_voxels_bytes(&mut self, pos: ChunkPos) -> Vec<u8> {
@@ -622,7 +622,7 @@ fn decode_tint_columns(reader: &mut VoxelReader<'_>) -> Result<Vec<[u8; 3]>, Str
 }
 
 /// Reencoda seções no mesmo formato que o addon manda (sem compressão — pro
-/// IPC local do Tauri isso não compensa; do addon pra cá, sim, ver
+/// cache em memória isso não compensa; do addon pra cá, sim, ver
 /// `addon_socket.rs`). `tints` malformado (tamanho errado) é gravado como
 /// ausente em vez de gerar um payload que o decoder rejeitaria.
 pub fn encode_voxels(sections: &[ChunkSection], tints: Option<&ChunkTints>) -> Vec<u8> {

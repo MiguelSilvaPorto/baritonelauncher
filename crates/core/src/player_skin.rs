@@ -1,7 +1,7 @@
 //! Skin do próprio jogador — o viewer desenha o modelo do Minecraft de
 //! verdade (cabeça/tronco/braços/pernas) com a textura que o jogador usa no
 //! jogo, em vez de um marcador genérico. Ver `docs/SPEC.md` e
-//! `src/player_model.ts`.
+//! `crates/app/src/models.rs`.
 //!
 //! Os bytes chegam do addon Java (mensagem `player_skin`, ver
 //! `addon_socket.rs`) já como PNG: o addon lê o que o client já tem carregado
@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 const MAX_SKIN_BYTES: usize = 512 * 1024;
 
 /// Assinatura de um PNG (`\x89PNG\r\n\x1a\n`), pra descartar payload que não
-/// seja imagem antes de mandar pro frontend.
+/// seja imagem antes de mandar pro viewer.
 const PNG_MAGIC: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 
 /// Skin do jogador como o viewer precisa: nome, variante do modelo
@@ -27,7 +27,7 @@ pub struct PlayerSkin {
     /// `"slim"` (Alex — braço de 3px de largura) ou `"wide"` (Steve — 4px).
     /// Qualquer outro valor cai em `"wide"`, que é o padrão do jogo.
     pub model: String,
-    /// PNG em data URL; o frontend usa direto como textura do modelo.
+    /// PNG em data URL; o viewer usa direto como textura do modelo.
     pub image_data_url: String,
 }
 

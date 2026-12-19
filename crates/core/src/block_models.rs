@@ -4,14 +4,14 @@
 //! `blockstates/*.json` + `models/block/*.json` do **client jar que o usuário
 //! já tem instalado** (mesma regra do `texture_atlas.rs`: nada é baixado nem
 //! empacotado da Mojang) e assa a geometria de cada variante num formato
-//! compacto pro frontend.
+//! compacto pro viewer.
 //!
 //! O porte é fiel ao jogo (26.3): mesmas faces/vértices do `FaceInfo`, mesma
 //! ordem de UVs do `CuboidFace`, rotação de elemento do `CuboidRotation`
 //! (eixo+ângulo com `rescale`), rotação de variante (x/y/z) e `uvlock` do
 //! `BlockMath`, UV padrão do `FaceBakery.defaultFaceUV`. O que o viewer recebe
 //! já está no espaço do bloco (1/16) e **já rotacionado**, na ordem de cantos
-//! da tabela `FACES` do `viewer3d.ts` — o frontend só posiciona no bloco.
+//! da tabela `FACES` do `crates/app/src/mesher.rs` - o viewer só posiciona no bloco.
 //!
 //! Blocos cujo modelo é um cubo cheio sem rotação **ficam de fora** do
 //! payload: o caminho antigo (cubo com textura por face) continua valendo pra
@@ -76,7 +76,7 @@ impl FaceDir {
         }
     }
 
-    /// Índice na tabela `FACES` do `viewer3d.ts`: [+x, −x, +y, −y, +z, −z].
+    /// Índice na tabela `FACES` do `crates/app/src/mesher.rs`: [+x, -x, +y, -y, +z, -z].
     fn frontend_index(self) -> usize {
         match self {
             FaceDir::East => 0,
@@ -151,7 +151,7 @@ impl BlockModels {
 }
 
 /// Versão do payload binário (ver `encode_payload` e o decoder em
-/// `viewer3d.ts`). Mudar o layout sem subir isto corrompe a decodificação em
+/// `crates/app/src/block_models.rs`). Mudar o layout sem subir isto corrompe a decodificação em
 /// vez de dar erro claro.
 pub const MODELS_PAYLOAD_VERSION: u8 = 1;
 
@@ -174,8 +174,7 @@ pub const MODELS_PAYLOAD_VERSION: u8 = 1;
 /// ```
 ///
 /// JSON dava ~11 MB (números e nomes de textura repetidos por face); este
-/// formato fica na casa dos MBs e é decodificado direto pra `TypedArray` no
-/// frontend.
+/// formato fica na casa dos MBs e é decodificado direto pelo viewer.
 pub fn encode_payload(models: &BlockModels) -> Vec<u8> {
     let mut out = Vec::with_capacity(4 * 1024 * 1024);
 
@@ -911,7 +910,7 @@ fn parse_when(value: &Value) -> Vec<String> {
             }
             if let Some(terms) = map.get("AND").and_then(|v| v.as_array()) {
                 // AND de condições distintas: cada uma vira uma condição; o
-                // frontend trata a lista como OR, então mantemos o AND como
+                // viewer trata a lista como OR, então mantemos o AND como
                 // uma condição só (união dos testes).
                 let parts: Vec<String> = terms
                     .iter()

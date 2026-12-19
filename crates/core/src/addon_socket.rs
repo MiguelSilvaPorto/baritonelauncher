@@ -144,7 +144,7 @@ enum AddonInstructionState {
 
 /// Pose real do jogador (pés + olhar) reportada pelo addon a cada `position`.
 /// O viewer usa x/y/z pro modelo e yaw/pitch pra orientá-lo — ver
-/// `src/player_model.ts`. Separado de `WorldCache::BlockPos` de propósito:
+/// `crates/app/src/models.rs`. Separado de `WorldCache::BlockPos` de propósito:
 /// aquele é posição de bloco inteira (chave de cache), este carrega ângulos.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct BotPose {
@@ -155,7 +155,7 @@ pub struct BotPose {
     pub pitch: f32,
 }
 
-/// Roda pro resto da vida do app (`tauri::async_runtime::spawn`ada uma vez em
+/// Roda pro resto da vida do app (spawnada uma vez em
 /// `run()`). Se a porta já estiver em uso (ex: outra instância do app
 /// rodando), loga e desiste — não derruba o app por causa disso.
 pub async fn listen(state: Arc<crate::AppState>) {
@@ -187,7 +187,7 @@ async fn handle_connection(stream: TcpStream, state: Arc<crate::AppState>) {
         .unwrap_or_else(|_| "addon".to_string());
 
     // O socket é dividido em leitura (aqui) e escrita (tarefa própria
-    // consumindo o canal) — os comandos Tauri mandam linhas pro canal via
+    // consumindo o canal) - os métodos do AppCore mandam linhas pro canal via
     // `AppState.addon_tx` sem precisar alcançar o `TcpStream`.
     let (read_half, mut write_half) = stream.into_split();
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();

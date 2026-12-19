@@ -1,21 +1,5 @@
-# Logs
-logs
-*.log
-npm-debug.log*
-yarn-debug.log*
-yarn-error.log*
-pnpm-debug.log*
-lerna-debug.log*
-
-node_modules/
-dist/
-dist-ssr/
-*.local
-
-# Rust & Tauri builds
+# Rust build artifacts
 target/
-src-tauri/target/
-src-tauri/gen/schemas/
 .stfolder/
 
 # Editor directories and files
@@ -29,11 +13,10 @@ src-tauri/gen/schemas/
 *.sln
 *.sw?
 
-# Cache local do minecraft-data/asset pipeline (baixado por versão, não versionado)
-src-tauri/.cache/
+# Local asset caches (derived from the user's installed Minecraft client jar, never versioned)
 crates/core/.cache/
 
-# Build do addon Java (Gradle)
+# Addon Java build (Gradle)
 mod-addon/.gradle/
 mod-addon/build/
 mod-addon/run/

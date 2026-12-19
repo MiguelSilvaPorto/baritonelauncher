@@ -5,7 +5,7 @@ App desktop escrito **100% em Rust** (workspace Cargo: `crates/core` + `crates/a
 [Baritone](https://github.com/cabaletta/baritone) — mod de pathfinding do Minecraft — de uma
 ferramenta controlada por comando de chat em um sistema orquestrado externamente, com:
 
-- **Visualização própria** do mundo que o bot já explorou, renderizada fora do jogo
+- **Visualização 3D própria** do mundo que o bot já explorou, renderizada fora do jogo
 - **Fila de instruções** que o bot executa em sequência/prioridade (explorar, minerar, construir,
   buscar item em baú)
 - **Editor de schematic** onde desenhar/importar uma build já *é* a instrução, estilo WorldEdit
@@ -16,24 +16,22 @@ quê, quando e em que ordem. Ver [`docs/SPEC.md`](docs/SPEC.md) para a especific
 arquitetura e [`docs/CHANGELOG.md`](docs/CHANGELOG.md) para o histórico de mudanças; o índice da
 documentação (com as referências externas oficiais) está em [`docs/README.md`](docs/README.md).
 
-> **Status: app 100% Rust — etapa 4 (backend + viewer 3D wgpu + editor + nuvens/modelos reais).** O
-> novo app nativo já compila e roda só com Cargo (`cargo run -p baritone-orchestrator`): shell/rail,
+> **Status: app 100% Rust concluído (backend + viewer 3D wgpu + editor + nuvens/modelos reais).**
+> Compila e roda só com Cargo (`cargo run -p baritone-orchestrator`), sem `npm`/`node`: shell/rail,
 > HUD de vitais, painel de mobs, fila executando `travel_to`/`explore` de verdade, armazém, Config
-> persistida, aba Jogar (CurseForge/Java/instâncias/mundos/abrir/prévia) e a paleta com os ícones
+> persistida, aba Jogar (CurseForge/Java/instâncias/mundos/abrir/prévia) e paleta com os ícones
 > reais do atlas do client jar local. O **viewer 3D é nativo em `wgpu`**: chunks reais com texturas
 > do jar local, modelos de bloco assados, luz/tints de bioma, água/lava animadas, céu com ciclo
-> dia/noite, **nuvens vanilla** (padrão 12×12×4 do `clouds.png`, deriva/altura/cor dia-noite e fade
-> ao atravessar a camada), névoa, câmera orbit/pan/zoom/voo, clique no terreno com popup que
-> enfileira "Ir para"/"Explorar daqui", marcadores das instruções, **modelo real do jogador** com a
-> skin enviada pelo addon (wide/slim, camadas de sobreposição e caminhada) e **modelos reais dos
-> mobs suportados** (zumbi/bebê, esqueleto, creeper, aranha, vaca/bebê, porco/bebê, ovelha com lã
-> tingida pela cor real, galinha/bebê) com animação e rótulos projetados (hostil em vermelho); o
-> **editor de schematic** usa o mesmo renderizador wgpu com ferramentas Selecionar/Colocar/Quebrar,
-> região por dois cliques ou arrasto, ghosts âmbar, hover teal e Aplicar que gera Mine/Build na
-> fila. Falta só a limpeza final (remover o frontend TypeScript/Tauri legado e atualizar docs). O
-> frontend TypeScript/Vite/Three.js e a casca Tauri antigos continuam no repositório **só como
-> referência** dessa portagem e serão removidos no fim — o app novo não depende de `npm`/`node`. Ver
-> "O que falta" abaixo.
+> dia/noite, **nuvens vanilla** (`clouds.png` do jar local: padrão 12×12×4 blocos, altura 192,33,
+> deriva de 0,6 bloco/s, cor dia/noite e fade ao atravessar a camada), névoa, câmera orbit/pan/zoom/
+> voo, clique no terreno com popup que enfileira "Ir para"/"Explorar daqui", marcadores das
+> instruções, **modelo real do jogador** com a skin enviada pelo addon (variantes wide/slim, camadas
+> de sobreposição e caminhada) e **modelos reais dos mobs suportados** (zumbi e bebê, esqueleto,
+> creeper, aranha, vaca/bebê, porco/bebê, ovelha com lã tingida pela cor real, galinha/bebê) com
+> animação e rótulos projetados em PT-BR. O **editor de schematic** usa o mesmo renderizador com
+> ferramentas Selecionar/Colocar/Quebrar, região por dois cliques ou arrasto, ghosts âmbar, hover
+> teal e Aplicar que gera `mine`/`build` reais na fila. O frontend TypeScript/Tauri legado foi
+> removido; o app não depende de `npm`/`node`. Ver "O que falta" abaixo.
 
 ## Arquitetura
 
@@ -51,9 +49,11 @@ Addon Java (mod-addon/ — NeoForge, real)                    App Rust nativo (c
                          manda vitais, posição + rotação, skin do jogador, mobs ao redor e o chunk
                          em voxels; recebe instruções/cancelamento — baú ainda não trafega
 ```
-O frontend nativo fica em `crates/app/src/` (`app.rs`, `views.rs`, `theme.rs`, `palette.rs`,
-`renderer.rs`, `mesher.rs`, `block_models.rs`, `models.rs`); o viewer 3D e o editor já renderizam
-terreno/fluidos/modelos de bloco, nuvens, modelo do jogador e mobs, além de ghosts/seleção em wgpu.
+
+O frontend nativo fica em `crates/app/src/` (`main.rs`, `app.rs`, `views.rs`, `theme.rs`,
+`palette.rs`, `renderer.rs`, `mesher.rs`, `block_models.rs`, `models.rs`); o viewer 3D e o editor
+renderizam terreno/fluidos/modelos de bloco, nuvens, jogador e mobs, além de ghosts/seleção em
+wgpu.
 
 ## Identidade visual
 
@@ -75,89 +75,65 @@ Tipografia: **IBM Plex Sans** (UI) + **IBM Plex Mono** (dados/coordenadas).
 ```bash
 cargo run -p baritone-orchestrator   # app nativo completo (Rust puro, sem npm/node)
 cargo check --workspace
-cargo test --workspace               # testes do core (inclui atlas: pula se não houver jar local)
+cargo test --workspace               # core + app (atlas/entidades: pula se não houver jar local)
 ```
 
-O frontend TypeScript/Tauri antigo (legado, só como referência até a portagem do viewer 3D):
-
-```bash
-npm install
-npm run app      # = tauri dev (legado)
-npm run build    # tsc --noEmit + vite build (legado)
-```
-
-No Linux, se o ícone não aparecer na barra de tarefas em modo dev, rode
-`scripts/install-desktop-linux.sh` uma vez.
+O app lê o client jar que já estiver instalado em `~/.minecraft/versions/<versão>/` (nunca baixa
+nada da Mojang) e guarda os caches derivados em `crates/core/.cache/` (fora do git).
 
 ## O que falta (honesto, sem maquiar)
 
-- **Limpeza final (etapa 5)** — o viewer/editor já tem paridade funcional em Rust puro (`wgpu`,
-  modelos reais de jogador/mobs, nuvens, etc.), mas o código Three.js/Tauri legado em `src/`/
-  `src-tauri/`/`index.html`/`package.json` e a documentação que ainda descreve essa casca antiga
-  precisam ser removidos/atualizados no fim.
-- **Baús e instruções além de `travel_to`/`explore`** — o addon já manda o chunk inteiro
-  (`chunk_voxels`) e a fila já executa de verdade pelo canal reverso (o app manda `instruction`/
-  `cancel` e recebe `instruction_status` com status e progresso); `StorageIndex` continua vazio (sem
-  leitura de baú/`ContainerScreen`) e `Mine`/`Build`/`Craft`/`Smelt` ainda não têm executor no addon.
-- **`SurvivalProcess` (reagir a ameaça) e simulação de `ContainerScreen`** — a **detecção** de mobs
-  já existe (o addon varre as criaturas ao redor e manda `entities`; o viewer identifica cada uma),
-  mas nenhuma decisão de lutar/fugir/levantar escudo, e crafting/fundição continuam só descritos em
-  `docs/SPEC.md`.
-- **Modelos de mobs limitados aos tipos suportados** — o viewer desenha os modelos reais de zumbi
-  (afogado/husk e bebê), esqueleto (errante/wither/bogged), creeper, aranha (aranha da caverna em
-  escala 0,7), vaca (bebê/mooshroom), porco (bebê), ovelha (lã tingida pela cor real; tosquiada sem
-  sobreposição) e galinha (bebê) — com animação de caminhada e rótulos projetados; qualquer outra
-  criatura (aldeões, peixes, cavalos, bosses...) fica só no rótulo, e ainda não há camada de
-  equipamento/item na mão. As texturas vêm do jar local extraídas por `get_entity_textures`.
-- **Terreno real com bloco real por posição** (greedy meshing, heightmap) — o viewer 3D
-  (`src/viewer3d.ts`, Three.js/WebGL) renderiza os voxels reais do `chunk_voxels` em coordenadas
-  reais, com uma textura por face extraída do jar local (`src-tauri/src/texture_atlas.rs`), tint de
-  bioma real por coluna (grama/folhagem/água, resolvido pelo `BiomeColors` do client no addon) e os
-  **modelos de verdade** dos blocos não-cúbicos assados do jar (`src-tauri/src/block_models.rs`:
-  tocha, cogumelo, vitória-régia, flor, escada, cerca, grade...). O que falta é blocos de **mods**
-  (caem no cubo), block entities (baú, texto de placa) e tint por energia (fio de redstone é vermelho
-  fixo); o bioma é amostrado no topo da coluna (bloco subterrâneo usa o bioma da superfície). (O
-  spec descreve esse renderer como wgpu nativo; aqui é WebGL dentro do próprio
-  webview do app — decisão explícita pra evitar o risco de embutir uma superfície wgpu numa janela
-  separada sem conseguir validar visualmente.)
-- **Ingestão do `minecraft-data`** (itens/blocos/receitas) — os structs Rust (`Item`, `Block`,
-  `Recipe`, `IngredientRef`) já existem em `src-tauri/src/items.rs`, incluindo a função
-  `fits_inventory_2x2`, mas nada os popula ainda. (Diferente do atlas de texturas, que já lê o jar
-  local de verdade — isso aqui ainda não foi implementado.)
-- **Editor de schematic** — a base funciona (paleta visual com texturas reais, seleção de região,
-  colocar/quebrar em ghost, diff contra o mundo real → instrução na fila), mas faltam: inspetor de
-  **blockstate** (escolher a variante de escada/eixo de tora/laje — o editor ainda trabalha só com o
-  nome do bloco), import de `.litematic`,
-  paleta vinda de um registro real de blocos (hoje é derivada dos nomes de textura do atlas) e
-  executor de `Mine`/`Build` no addon (a instrução fica na fila) — ver `docs/CHANGELOG.md`.
-- **Login Microsoft (servidores online)** — a aba Jogar abre o jogo em **sessão offline**: mundos
-  singleplayer entram normalmente, mas servidor com `online-mode` recusa. Login com device code (e
-  token salvo) ainda não existe; o app não lê o token do CurseForge de propósito.
-- **Detecção limitada ao CurseForge** — a aba Jogar procura a instalação do CurseForge (padrão
-  `~/Documents/curseforge/minecraft`, configurável); outros launchers (Prism, Modrinth App, oficial)
-  não são detectados ainda.
-- **Persistência** do `StorageIndex` (hoje só em memória) — o **mundo explorado** já é salvo em
-  disco (`world.log`, gravado chunk a chunk; `world.json` com a versão do jogo e a última posição do
-  bot) e reaparece com o jogo fechado (ver `src-tauri/src/world_store.rs`). O viewer desenha uma
-  **janela** desse mundo ao redor do bot/câmera (o resto fica no disco e volta quando você chega
-  perto) — é o que mantém o fps estável por mais que você explore.
+- **Sem dados de baú/inventário** — `chunk_voxels` carrega o terreno, mas não block entities, e
+  não há simulação de `ContainerScreen`: `StorageIndex` continua vazio (e só em memória, sem
+  persistência entre reinícios). `items.rs` tem os structs (`Item`, `Block`, `Recipe`...) mas nada
+  os popula ainda (sem ingestão de `minecraft-data`).
+- **Chunks são um snapshot, não um mundo vivo** — `chunk_voxels` é o chunk como estava quando o
+  client carregou; blocos minerados/colocados depois não são reenviados, e blocos de entidade
+  (baú, placa, estandarte) não são desenhados. Não existe canal de delta por bloco.
+- **Instruções cobrem `travel_to`/`explore`/`mine`/`build`** — o canal reverso funciona de ponta a
+  ponta e `Mine`/`Build` do editor executam pelo `IBuilderProcess` do addon; `FetchFromChest`/
+  `Craft`/`Smelt` ainda não têm executor no addon e o compositor da UI só cria `travel_to`/`explore`.
+- **Sem `SurvivalProcess`/reação a ameaças** — o addon varre os mobs ao redor e manda `entities`,
+  o viewer desenha os modelos suportados e rotula o resto, mas nada luta/foge/levanta escudo; a
+  simulação de `ContainerScreen` para crafting/fundição continua só no spec.
+- **Modelos de mobs limitados aos tipos suportados** — zumbi (afogado/husk e bebê), esqueleto
+  (errante/wither/bogged), creeper, aranha (aranha da caverna em escala 0,7), vaca (bebê/
+  mooshroom), porco (bebê), ovelha (com lã tingida pela cor real; tosquiada sem sobreposição) e
+  galinha (bebê) têm geometria/animação/textura do jar local; qualquer outra criatura fica só no
+  rótulo. Sem camada de equipamento/item na mão, sem animação de dano/morte, e variantes de clima
+  usam a textura temperada.
+- **Nuvens com altura fixa do overworld e fade do viewer** — altura sempre 192,33 (o addon não
+  manda a dimensão) e o fade/fog usam a névoa da cena do viewer, não o fog de 2048 blocos do jogo;
+  a camada some quando a câmera chega perto/atravessa a altura para não tampar o terreno.
+- **Tint de bioma é real, mas por coluna (superfície)** — o addon resolve grama/folhagem/água com o
+  `BiomeColors` do client no topo de cada coluna; blocos subterrâneos usam o bioma da superfície,
+  não há cor de céu/fog por bioma e tint por energia é aproximado (redstone vermelho fixo).
+- **Modelos de bloco vêm do jar vanilla** — blocos de mods (ou modelos não resolvidos) caem no cubo
+  cheio; texturas 32×32 estáticas que o atlas pula viram branco tingido naquelas faces.
+- **Aba Jogar: lançamento offline, só CurseForge** — `minecraft_launch.rs` monta a linha de comando
+  dos JSONs de versão já instalados e abre o jogo com `--accessToken 0` (UUID fixo): singleplayer
+  entra, servidor com `online-mode` recusa; login Microsoft fica pra depois e o token do CurseForge
+  não é lido. A detecção cobre a instalação do CurseForge (`~/Documents/curseforge/minecraft`,
+  configurável); outros launchers não.
+- **Cache de mundo global** — um único `world.log` por app mistura chunks de servidores/mundos
+  diferentes (sem separação por mundo).
+- **Viewer desenha uma janela limitada do mundo explorado** — `sweepChunkWindow` esconde/descarta
+  chunks além de `keepRadiusChunks` (segue o fog da Config, teto de 26 chunks) ao redor do bot e do
+  alvo da câmera, com `fog_far` limitado a 400 blocos; o resto fica no disco e volta quando o
+  bot/câmera retorna.
+- **Editor de schematic em nomes de bloco** — sem seletor de blockstate/variante (escada/laje/tora
+  viram o bloco simples), sem import de `.litematic`, e a paleta deriva nomes das texturas do atlas
+  em vez de um registro real de blocos.
 
 ## Estrutura do repositório
 
 - `crates/core/src/` — backend Rust puro executado direto pela UI (sem IPC): `lib.rs` (`AppCore` +
   tarefas de fundo), `world_cache.rs`, `world_store.rs`, `addon_socket.rs`, `instructions.rs`,
-  `schematic.rs`, `settings.rs`, `texture_atlas.rs`, `block_models.rs`, `minecraft_launch.rs`...
-- `crates/app/src/` — frontend nativo Rust (`egui`/`eframe` + `wgpu`): `main.rs`, `app.rs`
-  (polling/estado/streaming de chunks), `views.rs` (rail + seis views), `theme.rs` (tokens visuais),
-  `palette.rs` (atlas + ícones da paleta), `renderer.rs` (viewer 3D wgpu: câmera, céu, névoa,
-  overlays), `mesher.rs` (malhas de chunk, luz, fluidos, picking) e `block_models.rs` (decoder de
-  modelos assados).
-- `src/` e `src-tauri/` — frontend TypeScript/Three.js e casca Tauri **legados**, mantidos só como
-  referência para a portagem do renderizador 3D até a limpeza final (não adicione features aqui).
-- `mod-addon/` — addon Java real (NeoForge), ver [`mod-addon/README.md`](mod-addon/README.md).
-- `docs/README.md` — índice da documentação, incluindo as referências externas oficiais.
-- `docs/PROTOCOL.md` — socket app ↔ addon: mensagens e formato binário do `chunk_voxels`.
-- `docs/CONFIG.md` — aba Config: campos, faixas aceitas e padrões.
-- `docs/CHANGELOG.md` — histórico de mudanças voltado ao usuário.
-- `docs/SPEC.md` — especificação completa da arquitetura e do produto.
-- `docs/mockup-visao-principal.html` — mockup original da UI (referência visual, não doc técnica).
+  `schematic.rs`, `settings.rs`, `storage_index.rs`, `items.rs`, `vitals.rs`, `time_estimate.rs`,
+  `mobs.rs`, `player_skin.rs`, `texture_atlas.rs`, `block_models.rs`, `minecraft_launch.rs`.
+- `crates/app/src/` — UI nativa Rust (`egui`/`eframe` + `wgpu`): `main.rs`, `app.rs`, `views.rs`,
+  `theme.rs`, `palette.rs`, `renderer.rs`, `mesher.rs`, `block_models.rs`, `models.rs`.
+- `mod-addon/` — addon Java NeoForge que roda dentro do Minecraft ao lado do Baritone (não faz
+  parte do build Cargo; ver `mod-addon/README.md`).
+- `docs/` — especificação, protocolo do socket, configuração, changelog e índice (`docs/README.md`).
+- `scripts/` — ferramentas de coordenação multiagente (`scripts/agents`) e testes delas.

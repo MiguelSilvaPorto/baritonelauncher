@@ -8,9 +8,9 @@
 //! `Settings::sanitized` prende cada campo na faixa aceita e os comandos
 //! devolvem o valor efetivo, pra UI mostrar o que de fato valeu.
 //!
-//! Os padrões espelham exatamente as constantes que existiam no frontend
-//! (`src/viewer3d.ts`, `src/main.ts`) — o app abre com o comportamento de
-//! sempre até o usuário mexer em algo.
+//! Os padrões espelham exatamente as constantes do viewer/UI
+//! (`crates/app/src/renderer.rs`, `crates/app/src/app.rs`) - o app abre com o
+//! comportamento de sempre até o usuário mexer em algo.
 
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -20,7 +20,7 @@ use std::path::Path;
 pub struct Settings {
     /// Distância (blocos) em que o fog fecha o horizonte do viewer. O teto não
     /// é estético: o viewer só mantém montada uma janela de chunks ao redor do
-    /// bot/câmera (`CHUNK_KEEP_RADIUS_MAX` em `viewer3d.ts`), e um fog além
+    /// bot/câmera (`CHUNK_KEEP_RADIUS_MAX` em `crates/app/src/renderer.rs`), e um fog além
     /// dela mostraria o vazio em vez de terreno (o `updateFog` fecha a névoa
     /// antes da borda).
     pub fog_far: f32,

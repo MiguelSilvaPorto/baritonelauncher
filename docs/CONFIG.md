@@ -6,7 +6,7 @@ devolveu — se um valor estiver fora da faixa, ele é preso lá e a UI exibe o 
 
 ## Onde ficam
 
-- Linux: `~/.local/share/dev.baritone.orchestrator/settings.json` (mesmo diretório do `world.cache`).
+- Linux: `~/.local/share/dev.baritone.orchestrator/settings.json` (mesmo diretório do `world.log`).
 - JSON legível, gravado de forma atômica (`tmp` + rename) a cada mudança.
 - Campo novo cai no padrão (`#[serde(default)]`); arquivo corrompido é logado e o app segue com os
   padrões. "Restaurar padrões" volta tudo ao comportamento original.
@@ -29,11 +29,11 @@ devolveu — se um valor estiver fora da faixa, ele é preso lá e a UI exibe o 
 Os padrões são exatamente as constantes que o app usava antes da aba existir — não mexer em nada é o
 mesmo que o comportamento antigo.
 
-## Comandos Tauri
+## Métodos do AppCore
 
 - `settings_get` — lê o arquivo (ou os padrões) e devolve o valor efetivo.
 - `settings_set` — valida, prende na faixa, persiste e devolve o valor efetivo.
 - `settings_reset` — volta tudo pro padrão.
 
 Implementação e testes (round-trip, arquivo ausente/corrompido, clamp, JSON parcial):
-`src-tauri/src/settings.rs`.
+`crates/core/src/settings.rs`.

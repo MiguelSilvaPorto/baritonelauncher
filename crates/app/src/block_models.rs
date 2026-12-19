@@ -1,6 +1,6 @@
 //! Decoder + variant matching for the real block models baked by
-//! `crates/core/src/block_models.rs` (same binary format `block_models.ts`
-//! decoded in the legacy frontend).
+//! `crates/core/src/block_models.rs` (same binary payload decoded into the
+//! viewer's per-face quads).
 
 use std::collections::HashMap;
 

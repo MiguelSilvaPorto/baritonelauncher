@@ -1,6 +1,6 @@
-//! Real Minecraft models for the player and supported mobs, ported from the
-//! legacy `player_model.ts` / `entity_models.ts` (ModelPart.Cube geometry/UVs,
-//! PartPose pivots/rotations, 20 Hz walk animation and setupAnim formulas).
+//! Real Minecraft models for the player and supported mobs: ModelPart.Cube
+//! geometry/UVs (standard 64×64 skin layout), PartPose pivots/rotations, the
+//! 20 Hz walk animation and per-mob `setupAnim` formulas.
 
 use crate::mesher::MeshVertex;
 use glam::{Mat4, Vec3};
