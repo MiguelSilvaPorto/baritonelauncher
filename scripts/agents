@@ -1268,12 +1268,22 @@ def merge_task(t, a):
 def cmd_finish(a):
     # O worktree da tarefa pode ser removido no fim; trabalhar a partir do
     # checkout principal evita ficar com o diretório atual apagado.
+    orig_cwd = Path.cwd()
     os.chdir(main_root())
     with locked_state(write=False) as st:
         t = dict(st["tasks"].get(a.slug) or die(f"tarefa '{a.slug}' não existe"))
     if t["status"] != "active" and (t.get("merged") or a.no_merge):
         die(f"a tarefa '{a.slug}' já está {t['status']}"
             + (" e integrada" if t.get("merged") else ""))
+    wt = task_worktree(t)
+    if os.name == "nt" and wt and wt.is_dir() and not a.keep and (not a.no_merge or a.remove):
+        try:
+            orig_cwd.resolve().relative_to(wt.resolve())
+        except ValueError:
+            pass
+        else:
+            die("no Windows o worktree não pode ser apagado enquanto o terminal/sessão está dentro dele.\n"
+                f"Mova a sessão para {main_root()} e rode de novo: python scripts/agents finish {a.slug}")
     merged = pushed_ok = False
     if not a.no_merge:
         # Um merge por vez: duas tarefas terminando juntas não disputam a base.
@@ -1316,7 +1326,15 @@ def cmd_finish(a):
         st["tasks"][a.slug].update(status="done", finished=now(), merged=merged)
     if remove and wt.is_dir():
         # --force é necessário porque git recusa remover worktrees com submódulos.
-        git("worktree", "remove", "--force", str(wt), cwd=main_root())
+        r = None
+        for _ in range(5):
+            r = run(["git", "worktree", "remove", "--force", str(wt)], main_root())
+            if r.returncode == 0:
+                break
+            time.sleep(0.4)
+        else:
+            die(f"não consegui remover o worktree {wt}: {(r.stderr or r.stdout).strip()}\n"
+                "Feche o que estiver usando a pasta e rode 'scripts/agents gc --apply'.")
     print(f"Tarefa '{a.slug}' concluída; reservas liberadas."
           + (f" Merge feito em {base_of(t)}." if merged else "")
           + (" Worktree removido." if remove else "")
