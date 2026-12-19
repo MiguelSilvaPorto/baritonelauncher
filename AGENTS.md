@@ -605,8 +605,13 @@ So the flow doesn't stall, a task delivers what it promised and the rest becomes
    into your branch, merges any submodules touched, runs the project's tests (by default `npm run
    build` when `package.json` exists plus `cargo test` of `src-tauri/` or the root crate — override
    with `--test-cmd` or `BARITONE_AGENTS_TEST`, skip with `--no-test`), advances `main` by
-   fast-forward, pushes `main` to origin, releases claims and removes the worktree (use `--keep` to
-   keep it).
+   fast-forward, pushes `main` to origin, releases claims and removes the worktree (folder, git
+   registration and task branch; use `--keep` to keep it). **On Windows, run `finish` from outside
+   the worktree:** move the session to the primary checkout first (`session_move`) and run
+   `python scripts/agents finish <slug>` from there — Windows cannot delete a folder that is the
+   current directory of the calling shell/session, so `finish` refuses early (before merging) when
+   called from inside the worktree. After `finish` the session is already in the primary checkout
+   and the worktree is gone.
 4. If `finish` fails (conflict or tests), **nothing** goes to `main`: the task stays active. Fix it in
    your worktree and run `finish` again. Don't merge or push `main` outside `finish`.
 

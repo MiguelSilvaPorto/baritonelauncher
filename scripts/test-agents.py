@@ -398,6 +398,24 @@ class GcTest(unittest.TestCase):
         self.assertFalse(wt.exists())
         self.assertTrue((self.root / "c.txt").exists())
 
+    def test_finish_from_inside_worktree_is_refused_on_windows(self):
+        """No Windows a pasta não sai enquanto é o cwd do shell/sessão: recusa antes do merge."""
+        if os.name != "nt":
+            self.skipTest("only Windows keeps the worktree locked by the current directory")
+        self.run_agents("start", "claude", "nova")
+        wt = self.trees / "nova"
+        before = self.sh("git", "rev-parse", "main")
+        os.chdir(wt)
+        try:
+            with self.assertRaises(SystemExit) as cm:
+                self.run_agents("finish", "nova", "--no-test", "--no-push")
+        finally:
+            os.chdir(self.root)
+        self.assertEqual(cm.exception.code, 1)
+        self.assertEqual(self.sh("git", "rev-parse", "main"), before)
+        self.assertEqual(self.state()["tasks"]["nova"]["status"], "active")
+        self.assertTrue(wt.is_dir())
+
     def test_finish_tests_leaving_dirty_worktree_do_not_publish_merge(self):
         self.run_agents("start", "claude", "nova", "--claim", "a.txt")
         wt = self.trees / "nova"

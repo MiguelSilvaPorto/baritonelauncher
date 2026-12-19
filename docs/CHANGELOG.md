@@ -36,6 +36,13 @@ Notable user-facing changes to **Baritone Orchestrator** are documented here. Th
 
 ### Fixed
 
+- **`scripts/agents finish` deixava o worktree para trás no Windows quando rodado de dentro dele**:
+  o Windows não deixa apagar a pasta que é o diretório atual do terminal/sessão, então o merge ia
+  para a `main` mas a worktree ficava. Agora o `finish` recusa cedo (antes do merge) quando é
+  chamado de dentro do worktree no Windows, dizendo para mover a sessão ao checkout principal, e
+  tenta de novo a remoção; as regras no `AGENTS.md`/`CLAUDE.md` explicam o fluxo e que a pasta, o
+  registro no git e a branch da tarefa somem por completo depois do `finish`.
+
 - **Construir no criativo não colocava nada (ficava "ativo")**: o builder do Baritone **não busca
   materiais** — ele só coloca o que está no inventário do jogador (a mensagem `Missing materials for
   at least:` é dele), e no criativo o bot normalmente não tem o bloco escolhido na hotbar, então a
