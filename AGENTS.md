@@ -95,10 +95,10 @@ cd src-tauri && cargo test   # world_cache (payload round-trip) + texture_atlas 
 6. **New Rust commands** go under `mod commands` in `lib.rs` and must be added to both the
    `tauri::generate_handler![...]` list inside `commands::register` — Tauri won't expose one without
    the other.
-7. **Commits follow the worktree flow (section 9).** Commit on your task branch; merging it into
-   `main` **and pushing `main` to `origin`** are pre-authorized by that workflow (fetch, resolve
-   conflicts on the branch, verify, merge, push — finished work is expected to land on `origin/main`).
-   Committing directly on the primary checkout is still not allowed, and pushing anything else
+7. **Commits follow the `scripts/agents` flow (section 9).** Commit on your task branch
+   `agent/<agent>/<slug>`; `scripts/agents finish <slug>` is pre-authorized to merge into `main` and
+   push `main` to `origin` after tests (finished work is expected to land on `origin/main`).
+   Committing directly on the primary checkout is still not allowed, and anything outside `finish`
    (other branches, tags, force-pushes) still needs explicit permission.
 8. **Never commit `mod-addon/libs/*.jar`.** The Baritone jar is fetched by `mod-addon/scripts/
    fetch-baritone.sh` (which verifies its SHA-1 against the official release's `checksums.txt`) and is
@@ -427,85 +427,155 @@ cd src-tauri && cargo test   # world_cache (payload round-trip) + texture_atlas 
 - Keep comments concise; add them only to explain non-obvious behavior or point back to the relevant
   `docs/SPEC.md` section, not to restate what the code already says.
 
-## 9. Parallel work: one worktree per request, auto-merge and push into `origin/main`
+## 9. Parallel work: `scripts/agents` (worktree, reservations, queue)
 
-More than one agent session can be working on this repo at the same time. Concurrent edits to the
-same checkout lose writes and leave half-refactored trees behind (a Rust refactor and a texture fix
-already landed on top of each other once). So: **one request = one worktree + one branch**, and
-finished work is merged into `main` and pushed to `origin/main` — see "Finish" below.
+More than one agent session can work on this repo at the same time. To stop two agents from editing
+the same file or losing each other's writes, every task runs through **`scripts/agents`** (Python
+stdlib only, adapted from the winerust repo). On Windows call it as `python scripts/agents ...`; in
+bash/Linux/WSL `scripts/agents ...` works directly. Each task gets its own git worktree and branch, a
+row on the task board (so nobody repeats it), and reservations ("claims") of files/folders. State
+lives in `<git-common-dir>/agents/state.json`, shared by every worktree and never versioned.
 
-### Start a task
+### Before you start
 
-**Every request gets its own worktree** — a feature, an edit, or a fix for something an agent
-forgot. Don't reuse a previous task's worktree or branch, even for a one-line follow-up: the base
-has to be the current `origin/main`, and mixing tasks in one branch is how this tree got
-half-refactored before.
-
-```bash
-git fetch origin
-git worktree add ../baritonelauncher-<slug> -b <slug> origin/main
-cd ../baritonelauncher-<slug>
-# Dependências: NÃO rode `npm install` — aponte pro que já está instalado no checkout primário.
-ln -s /media/miguelsp/16a390df-c228-4540-a9b5-b4eeda5b6324/Github/baritonelauncher/node_modules node_modules
-```
-
-- Branch from **`origin/main`** (after `git fetch`), never from a stale local `main`.
-- **Reuse the primary checkout's builds — this is what makes a fresh worktree cheap:**
-  - `node_modules` → symlink the primary checkout's copy (above). It's already installed and works
-    for `tsc`/`vite`. Only when `package.json`/`package-lock.json` actually changed: run `npm install`
-    in the **primary checkout** (the shared install) and re-symlink — don't install per worktree.
-  - Rust → `export CARGO_TARGET_DIR=/media/miguelsp/16a390df-c228-4540-a9b5-b4eeda5b6324/Github/baritonelauncher/src-tauri/target`
-    before `cargo check`/`cargo test`, so the Tauri dependency tree isn't rebuilt from scratch
-    (concurrent builds serialize on the same lock — that's fine).
-- Worktrees live **as siblings** of the repo (`../baritonelauncher-<slug>`), never inside it — Vite,
-  `tsc` and the app watchers would pick them up and rebuild over each other's files.
-- If your harness can move the session's working directory into the worktree (e.g. OpenCode's
-  `session_move`), do that — a `cd` inside one shell command does **not** change where the file
-  editing tools write, and you'd silently keep editing the primary checkout.
-- `<slug>` is short kebab-case for the task (`player-renderer`, `leaf-tint`, …).
-- Never edit files in another session's worktree, and never edit the primary checkout while you have
-  a task branch.
-- Do the work, follow rule 4 (changelog), run the checks **in the worktree** (`npm run build`; `cd
-  src-tauri && cargo check`, plus `cargo test` when you touched Rust), then commit — English commit
-  messages, per section 8.
-
-### Finish: integrate `origin/main`, verify, merge, push
-
-Run this from inside the task worktree, only with the branch committed and its checks green:
-
-1. Integrate the **remote** tip into your branch first — this is where conflicts show up, and fixing
-   them on your own branch keeps the context fresh:
+1. Run `scripts/agents status` and see what is already in progress.
+2. If your task is already there with another agent, **don't do it**: tell the user.
+3. If you are not in a task worktree, create one and work **only** inside the folder it prints:
    ```bash
-   git fetch origin
-   git merge origin/main
+   scripts/agents start <agent> <slug> -m "descrição" --claim <arquivos>
    ```
-   Resolve every conflict, re-run the checks, commit. Optional dry run, without touching anything:
-   `git merge-tree --write-tree origin/main <slug>` — exit 0 = no textual conflict.
-2. Merge into `main` and push — finished work is expected to land on `origin/main`. Prefer the
-   primary checkout when it is **clean**; when it has another session's uncommitted work, don't
-   touch it — use a temporary worktree of `main` instead:
-   ```bash
-   # primário limpo:
-   cd /media/miguelsp/16a390df-c228-4540-a9b5-b4eeda5b6324/Github/baritonelauncher
-   # primário sujo (nunca mexa no trabalho não commitado de outra sessão):
-   # git worktree add ../baritonelauncher-main-merge main && cd ../baritonelauncher-main-merge
-   git fetch origin
-   git merge --ff-only origin/main     # o main local acompanha a origin
-   git merge --no-ff <slug>
-   ```
-3. Verify the merged `main` with the same checks (`npm run build`; `cargo test` when Rust was
-   touched). If it broke, `git reset --hard ORIG_HEAD` and go back to the worktree — **never push a
-   broken `main`**.
-4. Push: `git push origin main` (pre-authorized by this workflow, see rule 7).
-5. Clean up only after the push: `git worktree remove ../baritonelauncher-<slug>` and `git branch -d
-   <slug>`. If you used a temporary worktree of `main`, remove it too.
+   `<agent>` is who you are (`claude`, `opencode`, `gemini`, `codex`...); `<slug>` is short kebab-case
+   (`rust-ui`, `leaf-tint`, ...). The worktree is created as a sibling (default
+   `../<repo>.agents/<slug>`) from the latest `origin/main` (the script fetches it first). Then move
+   the session into that folder (e.g. OpenCode's `session_move`) — a `cd` inside one shell command
+   does not change where the editing tools write.
+4. If a file your task needs is already reserved, make a **pre-reservation**:
+   `start ... --claim <arquivos> --wait` joins the queue and only creates the worktree once everything
+   is free, already containing the earlier agent's work. `--queue` creates the worktree right away
+   and queues the rest.
+5. If the task continues another task that has not landed on `main` yet, use
+   `start ... --base <slug-da-outra-tarefa>` (or its branch). The worktree starts from the latest
+   `main` and receives the previous branch by merge; `finish` integrates everything into `main`.
 
-Notes:
+### Avoid conflicts before they exist
 
-- Textual conflicts are the easy case — the dangerous ones are semantic (main renamed a command
-  while your branch still calls the old name). The checks **after** the merge are the real gate.
-- One merge/push at a time: if `.git/MERGE_HEAD` exists, another session is mid-merge; wait. If the
-  push is rejected because `origin/main` moved, go back to step 1 (`git fetch` + `git merge
-  origin/main` on your branch) — never force-push.
-- Abandoning a task? `git worktree remove --force ../baritonelauncher-<slug>` and `git branch -D
-  <slug>` — don't leave stale worktrees around.
+- Conflicts never reach `main`: `finish` only advances `main` by fast-forward after merging and
+  testing.
+- `scripts/agents conflicts` simulates the merge with `main` without changing anything and shows
+  files you and another active task are touching. Run it before a large part and before `finish`;
+  `status` shows the same for every task.
+- A commit is blocked if you changed a file another active task already changed, even without a
+  reservation: join the queue instead of editing.
+
+### While you work
+
+- Reserve only what you will edit, preferring **specific files**:
+  `scripts/agents claim src-tauri/src/lib.rs`. Two tasks can work in the same module as long as they
+  touch different files; `finish` merges commits itself.
+- `scripts/agents who <caminho>` shows who reserved something. Never edit a file reserved by another
+  task.
+- In Claude Code, the hook in `.claude/settings.json` runs before every Edit/Write: it automatically
+  reserves what is free and **blocks** edits to files reserved by another task. Other AIs don't have
+  that block and must run `claim` themselves.
+- Builds and tests run in the task worktree (`npm run build` / `cargo test` as above). While the Node
+  frontend exists, reuse the primary checkout's `node_modules` (symlink/junction) instead of
+  installing per worktree; Rust builds stay in each task's own worktree/target.
+- Subagents launched from the same session share the worktree and count as one task. For parallel
+  work, each subagent needs its own task (`scripts/agents start ...`) and its own folder.
+- Don't switch branches, don't `reset`/`rebase`/`stash`, and never touch the primary checkout or
+  another agent's worktree.
+- `scripts/agents install-hook` installs a pre-commit hook that blocks conflicting commits (optional;
+  the hook lives in `.git/hooks`, shared by all worktrees).
+
+### When something you need is busy (queue)
+
+1. Join the queue: `scripts/agents claim --queue <arquivo>`. Order is arrival order; when the owner
+   finishes (`finish` put their work on `main`), the reservation passes to the next in line
+   automatically.
+2. Leave a process waiting for you **in the background**: `scripts/agents wait <arquivo>`. It finishes
+   on its own when the file becomes yours and already brings `main` (with the other's work) into your
+   worktree, so you continue without the user reminding you.
+   - OpenCode/Claude Code: run it in the background; you are notified when it ends.
+   - AIs without background processes: run `wait` at the end of what you can do now (it blocks until
+     released); `--timeout <segundos>` limits the wait.
+3. While waiting, work on another part of the task. If `wait` says it couldn't bring `main`, run
+   `git merge main` in the worktree and resolve it.
+4. `scripts/agents release <arquivo>` leaves the queue if you give up. A `wait` or `start --wait` in
+   progress stops waiting for what was released and continues with the rest: `start` creates the
+   worktree without that reservation; `wait` exits with code 5 if nothing remained. To give up a task
+   still waiting, use `scripts/agents finish <slug> --no-merge`.
+
+### Small change in another task's file (loan)
+
+To add a function, a line or a test, don't wait for the other task to finish and don't ask the user to
+mediate:
+
+1. **Whoever needs it** opens a task just for that change and runs
+   `scripts/agents borrow <arquivo> -m "o que vai mudar"`. If the owner has not changed the file yet,
+   the loan is granted immediately. If they have, the request reaches them and you join the queue:
+   leave `scripts/agents wait <arquivo>` in the background.
+2. **The owner** sees the request on the next command, commit or edit (and in `status`). Commit what
+   you already did in that file and run `scripts/agents lend <arquivo>`. Only refuse if you're close
+   to `finish`; in that case finish soon.
+3. **The borrower** makes only the requested change and runs `finish`. The file returns to the owner
+   automatically before whoever is in the queue.
+4. **The owner** does not edit the file meanwhile. `scripts/agents wait <arquivo>` warns when it comes
+   back and already brings the change in through `main`. If the other task hasn't changed anything
+   yet, `scripts/agents recall <arquivo>` takes it back.
+
+Both works join by merge; don't use `rebase`. There is only a conflict if both change the same lines.
+A big change is not a loan: use the queue.
+
+### Corrections that appear along the way
+
+So the flow doesn't stall, a task delivers what it promised and the rest becomes another task:
+
+- **Defect in what your own task changed** (or a test it broke): fix it here, before `finish`.
+- **Any other correction** (pre-existing defect, improvement, something in a file reserved by another
+  task): don't grow this task or hold `finish` for it. Open a new task, one per subject:
+  - in OpenCode, create a suggested-task card (`suggest_task`) without waiting for the reply to
+    continue;
+  - in other AIs, or without a card, report it in the final reply.
+- The new task must be understandable to someone who didn't see this conversation: file and line,
+  how to reproduce, cause (saying whether it's only a suspicion), what "done" means, and `--base` if
+  it depends on work not yet on `main`.
+- **Close early.** An open worktree holds files other agents need. With your part ready and tests
+  passing, go to `finish`; only keep the worktree open if it is broken. Big work closes in stages,
+  each one working on its own, and the rest continues in another task.
+- Release with `scripts/agents release` what you reserved and won't change.
+- Before opening, check `scripts/agents status` for an identical task.
+- After `finish`, don't resume the same task for another fix: start a new one from `main`.
+- **`finish` needs no approval.** The user authorized it (2026-12-19): with the part ready,
+  `scripts/agents check` clean and the tests passing, run `finish` without asking and then tell what
+  landed on `main` and what wasn't verified in real use. Stop and ask if tests fail for something you
+  don't know how to fix, if a conflict forces discarding another task's work, or if the user asked to
+  see it first. This does not authorize force-push, nor merging/pushing `main` outside `finish`.
+
+### When you finish
+
+1. `scripts/agents check` (must say "nenhum conflito").
+2. Commit on your branch `agent/<agent>/<slug>`. You don't need to push it: `finish` publishes `main`
+   and, after the merge, deletes the task branch (local and on GitHub) to keep the repo clean.
+3. `scripts/agents finish <slug>`. It does everything, one merge at a time: brings the current `main`
+   into your branch, merges any submodules touched, runs the project's tests (by default `npm run
+   build` when `package.json` exists plus `cargo test` of `src-tauri/` or the root crate — override
+   with `--test-cmd` or `BARITONE_AGENTS_TEST`, skip with `--no-test`), advances `main` by
+   fast-forward, pushes `main` to origin, releases claims and removes the worktree (use `--keep` to
+   keep it).
+4. If `finish` fails (conflict or tests), **nothing** goes to `main`: the task stays active. Fix it in
+   your worktree and run `finish` again. Don't merge or push `main` outside `finish`.
+
+### Stuck worktrees
+
+`scripts/agents gc` shows each worktree's activity and what got stuck: finished tasks that never
+landed on `main`, worktrees whose work is already on `main` or in another branch, folders created
+outside `agents`, and `agent/*` branches already integrated (on GitHub). Without `--apply` it only
+shows; `--apply` removes whatever is safe (never one with uncommitted changes) and `--apply --finish`
+also integrates the finished ones. `start` and `finish` already run the safe part of the cleanup
+themselves.
+
+The folder of an active task is never removed by `gc`: if the agent stopped and there is nothing to
+integrate, close it with `scripts/agents finish <slug> --no-merge --remove`. A folder with no task
+only leaves in the automatic cleanup after 2 hours of disuse.
+
+Anyone changing the cleanup in `scripts/agents` runs `python scripts/test-agents.py`.

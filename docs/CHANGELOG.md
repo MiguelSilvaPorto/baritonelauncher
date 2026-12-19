@@ -10,6 +10,15 @@ Notable user-facing changes to **Baritone Orchestrator** are documented here. Th
 
 ## [Não lançado]
 
+### Added
+
+- **Coordenação multiagente importada do winerust (`scripts/agents`)**: quadro de tarefas, worktree
+  e branch isolados por tarefa, reservas ("claims") de arquivos/pastas com fila, empréstimo entre
+  tarefas, previsão de conflitos e `finish` com testes/merge/push. O script (Python stdlib) foi
+  adaptado para este repo e para Windows (trava de estado via `msvcrt` quando não há `fcntl`); as
+  regras do fluxo estão na seção 9 do `AGENTS.md`/`CLAUDE.md` e o hook de auto-reserva do Claude Code
+  em `.claude/settings.json`.
+
 ### Fixed
 
 - **Construir no criativo não colocava nada (ficava "ativo")**: o builder do Baritone **não busca

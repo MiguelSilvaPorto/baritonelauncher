@@ -1,0 +1,1839 @@
+#!/usr/bin/env python3
+"""Coordenação de vários agentes de IA (Claude, Gemini, Codex, Cursor...) no Baritone Orchestrator.
+
+Cada tarefa ganha:
+  - um git worktree próprio (pasta e branch separadas, target/ de build separado);
+  - uma entrada no quadro de tarefas (evita duas IAs fazendo a mesma coisa);
+  - reservas ("claims") de arquivos/pastas (evita duas IAs editando o mesmo arquivo).
+
+O estado fica em <git-common-dir>/agents/state.json: compartilhado por todos os
+worktrees, nunca versionado. Só usa a biblioteca padrão do Python.
+
+Uso rápido:
+  scripts/agents start claude fix-pe-imports -m "Corrigir imports do PE" --claim modules/pe
+  scripts/agents status
+  scripts/agents claim modules/user32/src/window.rs     # dentro do worktree da tarefa
+  scripts/agents claim --queue modules/pe/src/lib.rs    # entra na fila se estiver ocupado
+  scripts/agents wait modules/pe/src/lib.rs             # bloqueia até a reserva ser sua
+  scripts/agents borrow modules/pe/src/lib.rs -m "..."  # mudança pequena: pede emprestado ao dono
+  scripts/agents who modules/pe/src/lib.rs
+  scripts/agents check                                   # antes de commitar
+  scripts/agents finish fix-pe-imports --remove
+"""
+
+import argparse
+import contextlib
+import copy
+import datetime as dt
+import difflib
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,60}$")
+
+# Um `start` interrompido à força deixa a marca `creating` na tarefa; depois
+# deste prazo (minutos) ela deixa de valer.
+CREATING_MAX_MIN = 60
+# A limpeza automática não toca worktree sem tarefa mexido há menos que isto (minutos).
+UNOWNED_GRACE_MIN = 120
+
+
+# --------------------------------------------------------------------------- git
+
+GIT_REPO_ENV = ("GIT_DIR", "GIT_INDEX_FILE", "GIT_WORK_TREE", "GIT_PREFIX",
+                "GIT_OBJECT_DIRECTORY", "GIT_COMMON_DIR")
+
+
+def git(*args, cwd=None, check=True, other_repo=False):
+    # Dentro de um hook do git, GIT_INDEX_FILE etc. apontam para o repositório
+    # que está commitando. Ao consultar outro repositório (um submódulo), essas
+    # variáveis precisam sair, senão o git lê o índice errado.
+    env = {k: v for k, v in os.environ.items() if k not in GIT_REPO_ENV} if other_repo else None
+    r = subprocess.run(["git", *args], cwd=cwd, text=True, capture_output=True, env=env,
+                       encoding="utf-8", errors="replace")
+    if check and r.returncode != 0:
+        die(f"git {' '.join(args)} falhou:\n{r.stderr.strip()}")
+    # rstrip, não strip: a coluna inicial do `git status --porcelain` é significativa.
+    return r.stdout.rstrip()
+
+
+def toplevel(cwd=None):
+    """Raiz do worktree atual; de dentro de um submódulo, sobe para o superprojeto."""
+    sup = git("rev-parse", "--show-superproject-working-tree", cwd=cwd, check=False)
+    return Path(sup or git("rev-parse", "--show-toplevel", cwd=cwd)).resolve()
+
+
+def common_dir():
+    """.git compartilhado do superprojeto, mesmo quando chamado de dentro de um submódulo."""
+    return Path(git("rev-parse", "--path-format=absolute", "--git-common-dir", cwd=toplevel()))
+
+
+def main_root():
+    """Raiz do checkout principal (não do worktree atual)."""
+    return common_dir().parent
+
+
+def state_dir():
+    d = common_dir() / "agents"
+    d.mkdir(exist_ok=True)
+    return d
+
+
+def worktrees_dir():
+    env = os.environ.get("BARITONE_AGENTS_DIR")
+    root = main_root()
+    return Path(env).resolve() if env else root.parent / f"{root.name}.agents"
+
+
+def submodule_paths(root):
+    out = git("config", "-f", ".gitmodules", "--get-regexp", r"submodule\..*\.path",
+              cwd=root, check=False)
+    return [line.split(None, 1)[1] for line in out.splitlines() if line.strip()]
+
+
+def changed_files(root, staged=False):
+    """Arquivos alterados no worktree, incluindo os de dentro dos submódulos."""
+    files = set()
+    subs = set(submodule_paths(root))
+    if staged:
+        out = git("diff", "--cached", "--name-only", cwd=root)
+        files.update(p for p in out.splitlines() if p and p not in subs)
+    else:
+        out = git("status", "--porcelain", "--untracked-files=all", cwd=root)
+        for line in out.splitlines():
+            p = line[3:].split(" -> ")[-1].strip('"')
+            if p not in subs:
+                files.add(p)
+    for sm in subs:
+        smdir = root / sm
+        if not (smdir / ".git").exists():
+            continue
+        cmd = ["diff", "--cached", "--name-only"] if staged else \
+              ["status", "--porcelain", "--untracked-files=all"]
+        out = git(*cmd, cwd=smdir, check=False, other_repo=True)
+        for line in out.splitlines():
+            p = line if staged else line[3:].split(" -> ")[-1].strip('"')
+            if p:
+                files.add(f"{sm}/{p}")
+    return sorted(files)
+
+
+# ------------------------------------------------------------------------- state
+
+def _open_lock(path):
+    lock = open(path, "a+b")
+    if os.name == "nt" and lock.seek(0, os.SEEK_END) == 0:
+        lock.write(b"\0")
+        lock.flush()
+    return lock
+
+
+def _lock(fh, write):
+    """flock portátil: fcntl no POSIX, msvcrt (trava exclusiva) no Windows."""
+    if fcntl is not None:
+        fcntl.flock(fh, fcntl.LOCK_EX if write else fcntl.LOCK_SH)
+        return
+    import msvcrt
+    while True:
+        try:
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            return
+        except OSError:
+            time.sleep(0.05)
+
+
+def _unlock(fh):
+    if fcntl is not None:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        return
+    import msvcrt
+    try:
+        fh.seek(0)
+        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+    except OSError:
+        pass
+
+
+@contextlib.contextmanager
+def locked_state(write=True):
+    d = state_dir()
+    with _open_lock(d / "state.lock") as lock:
+        _lock(lock, write)
+        try:
+            path = d / "state.json"
+            state = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+            state.setdefault("tasks", {})
+            state.setdefault("claims", {})
+            state.setdefault("queue", [])
+            state.setdefault("requests", [])
+            before = json.dumps(state, sort_keys=True)
+            yield state
+            if write:
+                grant_queued(state)
+                state["requests"] = open_requests(state)
+            if write and json.dumps(state, sort_keys=True) != before:
+                tmp = path.with_suffix(".tmp")
+                tmp.write_text(json.dumps(state, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+                tmp.replace(path)
+                log = d / "log.tsv"
+                with open(log, "a", encoding="utf-8") as f:
+                    f.write(f"{now()}\t{' '.join(sys.argv[1:])}\n")
+        finally:
+            _unlock(lock)
+
+
+def state_snapshot():
+    """Cópia do estado lida sob a trava, para calcular fora dela (o cálculo
+    consulta worktrees e git e pode levar minutos; não pode bloquear quem espera
+    para reservar/liberar o estado)."""
+    with locked_state(write=False) as st:
+        return copy.deepcopy(st)
+
+
+def now():
+    return dt.datetime.now().isoformat(timespec="seconds")
+
+
+def die(msg, code=1):
+    print(f"agents: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def norm_path(p, root):
+    """Converte um caminho para relativo à raiz do worktree, sem barra no fim."""
+    ap = (Path.cwd() / p).resolve() if not Path(p).is_absolute() else Path(p).resolve()
+    try:
+        rel = ap.relative_to(root)
+    except ValueError:
+        rel = Path(p)
+    s = rel.as_posix().strip("/")
+    return s or "."
+
+
+def overlaps(a, b):
+    return a == b or a == "." or b == "." or a.startswith(b + "/") or b.startswith(a + "/")
+
+
+def owner_of(state, path, exclude_task=None):
+    # Um arquivo emprestado é só de quem o pegou, mesmo dentro de uma pasta
+    # reservada pelo dono.
+    exact = state["claims"].get(path)
+    if exact and exact.get("loan"):
+        return (None, None) if exact["task"] == exclude_task else (path, exact)
+    for claimed, info in state["claims"].items():
+        if info["task"] != exclude_task and overlaps(claimed, path):
+            return claimed, info
+    return None, None
+
+
+def current_task(state, explicit=None):
+    if explicit:
+        if explicit not in state["tasks"]:
+            die(f"tarefa '{explicit}' não existe")
+        return explicit
+    env = os.environ.get("AGENT_TASK")
+    if env:
+        return current_task(state, env)
+    here = str(toplevel())
+    for slug, t in state["tasks"].items():
+        if t["status"] == "active" and t["worktree"] == here:
+            return slug
+    die("não estou dentro do worktree de uma tarefa. Use --task SLUG ou rode de dentro do worktree.")
+
+
+def do_claim(state, task, paths, root, queue=False):
+    """Reserva exatamente os caminhos pedidos (arquivo ou pasta).
+
+    Com queue=True, o que estiver ocupado entra na fila da tarefa em vez de
+    falhar; a reserva é concedida automaticamente quando o dono a liberar
+    (normalmente no `finish`, depois que o trabalho dele entrou na main).
+    """
+    agent = state["tasks"][task]["agent"]
+    conflicts = []
+    for p in dict.fromkeys(paths):
+        mine = state["claims"].get(p)
+        if mine and mine["task"] == task:
+            continue
+        claimed, info = owner_of(state, p, exclude_task=task)
+        # Dentro de uma pasta que já é desta tarefa, a fila dos outros não conta.
+        covered = any(c["task"] == task and p.startswith(q + "/") for q, c in state["claims"].items())
+        ahead = None if covered else queued_ahead(state, task, p)
+        if info or ahead:
+            who = info or ahead
+            line = (f"  {p}  ← já reservado como '{claimed}' por {who['agent']} (tarefa {who['task']})"
+                    if info else f"  {p}  ← {who['agent']} (tarefa {who['task']}) já está na fila antes")
+            if queue:
+                pos = enqueue(state, task, agent, p)
+                line += f"  → você está na fila (posição {pos})"
+            conflicts.append(line)
+            continue
+        state["claims"][p] = {"agent": agent, "task": task, "since": now()}
+    return conflicts
+
+
+def queued_ahead(state, task, path):
+    """Primeira entrada da fila de OUTRA tarefa que disputa este caminho, se houver."""
+    for q in state["queue"]:
+        if q["task"] == task:
+            if q["path"] == path:
+                return None
+            continue
+        if overlaps(q["path"], path):
+            return q
+    return None
+
+
+def enqueue(state, task, agent, path):
+    q = state["queue"]
+    if not any(e["task"] == task and e["path"] == path for e in q):
+        q.append({"path": path, "task": task, "agent": agent, "since": now()})
+    contenders = [e for e in q if overlaps(e["path"], path)]
+    return next(i for i, e in enumerate(contenders, 1) if e["task"] == task and e["path"] == path)
+
+
+def grant_queued(state):
+    """Concede, em ordem de chegada, as reservas da fila que ficaram livres."""
+    granted, kept = [], []
+    for q in state["queue"]:
+        t = state["tasks"].get(q["task"])
+        if not t or t["status"] != "active":
+            continue  # tarefa acabou: sai da fila
+        if state["claims"].get(q["path"], {}).get("task") == q["task"]:
+            continue  # já é dela
+        busy = owner_of(state, q["path"], exclude_task=q["task"])[1]
+        earlier = any(k["task"] != q["task"] and overlaps(k["path"], q["path"]) for k in kept)
+        if busy or earlier:
+            kept.append(q)
+            continue
+        state["claims"][q["path"]] = {"agent": q["agent"], "task": q["task"], "since": now(),
+                                      "from_queue": True}
+        granted.append(q)
+    state["queue"] = kept
+    return granted
+
+
+# ------------------------------------------------------------------- empréstimos
+#
+# Uma mudança pequena não precisa esperar a tarefa inteira de quem reservou o
+# arquivo. Emprestado, ele é só de quem o pegou (o dono fica barrado como
+# qualquer outro) e volta ao dono, na frente da fila, quando essa tarefa acaba.
+# Nunca há dois editando ao mesmo tempo: o dono commita a parte dele antes de
+# emprestar e recebe a do outro pela main.
+
+def tell(state, task, text):
+    """Deixa um aviso para a tarefa; ela o vê no próximo comando, commit ou edição."""
+    t = state["tasks"].get(task)
+    if t and t["status"] == "active":
+        t.setdefault("notices", []).append(text)
+
+
+def take_notices(state, task):
+    return state["tasks"][task].pop("notices", []) if task else []
+
+
+def show_notices(notices, file=None):
+    for n in notices:
+        print(f"aviso: {n}", file=file or sys.stdout, flush=True)
+
+
+def open_requests(state):
+    """Pedidos de empréstimo que ainda fazem sentido: as duas tarefas ativas e o
+    arquivo ainda com quem recebeu o pedido."""
+    def active(slug):
+        return state["tasks"].get(slug, {}).get("status") == "active"
+    return [r for r in state["requests"]
+            if active(r["task"]) and active(r["to"])
+            and (owner_of(state, r["path"])[1] or {}).get("task") == r["to"]
+            and any(q["task"] == r["task"] and q["path"] == r["path"] for q in state["queue"])]
+
+
+def has_touched(state, task, path):
+    """A tarefa já alterou este arquivo (commitado ou não)? Na dúvida, sim."""
+    t = state["tasks"][task]
+    if task_worktree(t) == main_root():
+        return True  # --here: não dá para separar o que é da tarefa
+    return path in task_changes(t)
+
+
+def lend_claim(state, path, borrower):
+    """Passa a reserva de um arquivo do dono atual para outra tarefa, com volta."""
+    owner = owner_of(state, path)[1]
+    state["claims"][path] = {"agent": state["tasks"][borrower]["agent"], "task": borrower, "since": now(),
+                             "loan": {"agent": owner["agent"], "task": owner["task"], "since": owner["since"]}}
+    return owner
+
+
+def drop_claims(state, task, paths=None, how="sem publicar mudanças"):
+    """Solta as reservas da tarefa (todas, ou só `paths`). O que era emprestado
+    volta ao dono em vez de ir para a fila; o que a tarefa emprestou passa a ser
+    de quem pegou, sem volta."""
+    def chosen(p, c):
+        return paths is None or p in paths or \
+            bool(c.get("returned")) and any(p.startswith(q + "/") for q in paths)
+
+    for p, c in list(state["claims"].items()):
+        loan = c.get("loan")
+        if c["task"] == task and chosen(p, c):
+            del state["claims"][p]
+            if loan and state["tasks"].get(loan["task"], {}).get("status") == "active":
+                state["claims"][p] = {**loan, "returned": True}
+                tell(state, loan["task"], f"{p} voltou para você: a tarefa {task} terminou com ele ({how}). "
+                     f"Antes de editar, rode: scripts/agents wait {p}")
+        elif loan and loan["task"] == task and \
+                (paths is None or any(p == q or p.startswith(q + "/") for q in paths)):
+            del c["loan"]
+
+
+# ---------------------------------------------------------------------- commands
+
+def cmd_start(a):
+    if not SLUG_RE.match(a.slug):
+        die("slug inválido: use letras minúsculas, números, '-', '.', '_' (ex.: fix-pe-imports)")
+    root = main_root()
+    if not a.here:  # com --here a pasta atual ainda não tem dono: a limpeza poderia levá-la
+        auto_gc()
+    with locked_state() as st:
+        if a.slug in st["tasks"] and st["tasks"][a.slug]["status"] == "active":
+            t = st["tasks"][a.slug]
+            die(f"a tarefa '{a.slug}' já está ativa com {t['agent']} em {t['worktree']}")
+        desc = a.message or a.slug
+        similar = []
+        for slug, t in st["tasks"].items():
+            if t["status"] != "active":
+                continue
+            if difflib.SequenceMatcher(None, desc.lower(), t["title"].lower()).ratio() >= 0.75:
+                similar.append(f"  {slug} ({t['agent']}): {t['title']}")
+        if similar and not a.force:
+            die("já existe(m) tarefa(s) ativa(s) parecida(s):\n" + "\n".join(similar)
+                + "\nSe for mesmo outra coisa, repita com --force.")
+
+        # --base com a branch (ou o slug) de outra tarefa: empilhar sobre ela sem
+        # herdar a cópia antiga do script nem integrar na branch dela. O worktree
+        # nasce da main mais recente e recebe a branch da outra tarefa por merge.
+        depends = None
+        dep_task = st["tasks"].get(a.base)
+        if dep_task and dep_task.get("branch"):
+            depends = dep_task["branch"]
+        elif a.base.startswith("agent/"):
+            depends = a.base
+        base = "main" if depends else a.base
+        claims = [norm_path(p, root) for p in a.claim]
+        st["tasks"][a.slug] = {"agent": a.agent, "title": desc, "status": "active",
+                               "branch": "", "worktree": "", "base": base, "created": now()}
+        if depends:
+            st["tasks"][a.slug]["depends_on"] = depends
+        if a.here:
+            st["tasks"][a.slug].update(branch=git("branch", "--show-current"), worktree=str(toplevel()))
+        conflicts = do_claim(st, a.slug, claims, root, queue=a.queue or a.wait)
+        if conflicts and not (a.queue or a.wait):
+            del st["tasks"][a.slug]
+            for p in claims:
+                if st["claims"].get(p, {}).get("task") == a.slug:
+                    del st["claims"][p]
+            die("não foi possível reservar:\n" + "\n".join(conflicts)
+                + "\nUse --queue para entrar na fila ou --wait para esperar a liberação.")
+    if conflicts:
+        print("pré-reserva na fila:\n" + "\n".join(conflicts), flush=True)
+        if a.wait:
+            print("o worktree só será criado quando tudo for liberado, a partir da main mais recente.", flush=True)
+            wait_for_claims(a.slug, claims, a.timeout, a.interval)
+
+    branch = f"agent/{a.agent}/{a.slug}"
+    wt = worktrees_dir() / a.slug
+    if not a.here:
+        # Nascer da base mais recente (inclui o que outras tarefas acabaram de publicar).
+        start_point = refresh_base(base)
+        wt.parent.mkdir(parents=True, exist_ok=True)
+        # O estado conhece a pasta antes de ela existir: um `gc` de outro agente
+        # no meio da criação vê que ela tem dono.
+        with locked_state() as st:
+            t = st["tasks"].get(a.slug)
+            if not t or t["status"] != "active":
+                die(f"a tarefa '{a.slug}' não está mais ativa; não criei o worktree.")
+            t.update(branch=branch, worktree=str(wt.resolve()), creating=now())
+        exists = git("rev-parse", "--verify", "--quiet", f"refs/heads/{branch}", cwd=root, check=False)
+        added = False
+        try:
+            if exists:
+                git("worktree", "add", str(wt), branch, cwd=root)
+            else:
+                git("worktree", "add", "-b", branch, str(wt), start_point, cwd=root)
+            added = True
+            if not a.no_submodules:
+                print("Inicializando submódulos no worktree...", flush=True)
+                git("submodule", "update", "--init", "--recursive", cwd=wt)
+        except BaseException:
+            undo_start(a.slug, wt if added else None, None if exists else branch)
+            raise
+        if exists:
+            print(sync_with_base(wt, start_point))
+        if depends:
+            print(f"trazendo {depends} (tarefa da qual esta depende): " + sync_with_base(wt, depends))
+    with locked_state() as st:
+        st["tasks"][a.slug].pop("creating", None)
+        queued = [q["path"] for q in st["queue"] if q["task"] == a.slug]
+        mine = [p for p, c in st["claims"].items() if c["task"] == a.slug]
+
+    t_wt = wt if not a.here else toplevel()
+    print(f"""
+Tarefa '{a.slug}' iniciada para {a.agent}.
+  pasta:    {t_wt}
+  branch:   {branch if not a.here else '(atual)'}
+  reservas: {', '.join(mine) or '(nenhuma ainda)'}""" + (f"""
+  na fila:  {', '.join(queued)}  → rode em segundo plano: scripts/agents wait {' '.join(queued)}""" if queued else "") + f"""
+
+Abra a IA nessa pasta (ex.: cd {t_wt} && claude). Dentro dela:
+  scripts/agents claim <arquivo>            antes de editar algo novo
+  scripts/agents conflicts                  prevê conflitos com a main e outras tarefas
+  scripts/agents check                      antes de commitar
+  scripts/agents finish {a.slug}            ao terminar""")
+
+
+def undo_start(slug, wt, branch):
+    """Desfaz um `start` que falhou ao criar o worktree: a tarefa, as reservas e
+    a fila saem do estado, e o mesmo `start` pode ser repetido. `wt` e `branch`
+    só vêm preenchidos quando foi este `start` que os criou."""
+    root = main_root()
+    with locked_state() as st:
+        if wt:
+            run(["git", "worktree", "remove", "--force", str(wt)], root)
+        if branch:
+            run(["git", "branch", "-q", "-d", branch], root)
+        st["tasks"].pop(slug, None)
+        drop_claims(st, slug)
+        st["queue"] = [q for q in st["queue"] if q["task"] != slug]
+
+
+def being_created(t):
+    """O `start` desta tarefa ainda está criando o worktree: a pasta pode não
+    existir ou estar pela metade."""
+    since = t.get("creating")
+    return bool(since) and dt.datetime.now() - dt.datetime.fromisoformat(since) < dt.timedelta(minutes=CREATING_MAX_MIN)
+
+
+def task_worktree(t):
+    """Pasta da tarefa, ou None se ela ainda não tem uma (`start --wait` na fila).
+    `Path("")` seria a pasta atual, que pode ser o checkout principal."""
+    return Path(t["worktree"]) if t.get("worktree") else None
+
+
+def cmd_claim(a):
+    root = toplevel()
+    paths = [norm_path(p, root) for p in a.paths]
+    with locked_state() as st:
+        task = current_task(st, a.task)
+        conflicts = do_claim(st, task, paths, root, queue=a.queue)
+        notices = take_notices(st, task)
+    show_notices(notices)
+    if conflicts and a.queue:
+        waiting = [c.split()[0] for c in conflicts]
+        print("reservado o que estava livre. Na fila:\n" + "\n".join(conflicts)
+              + "\nPara ser avisado quando for sua, rode em segundo plano:\n"
+              f"  scripts/agents wait {' '.join(waiting)}")
+        return
+    if conflicts:
+        die("conflito de reserva:\n" + "\n".join(conflicts)
+            + "\nUse 'scripts/agents claim --queue ...' para entrar na fila, ou trabalhe em outra parte."
+            + "\nMudança pequena? 'scripts/agents borrow <arquivo> -m \"o que vai mudar\"' pede emprestado ao dono.", 2)
+    print("reservado.")
+
+
+def cmd_borrow(a):
+    """Pega emprestado, para uma mudança pequena, um arquivo reservado por outra
+    tarefa. Se ela ainda não o alterou, o empréstimo sai na hora; se já alterou,
+    vira um pedido, e esta tarefa entra na fila enquanto espera a resposta."""
+    root = toplevel()
+    paths = list(dict.fromkeys(norm_path(p, root) for p in a.paths))
+    for p in paths:
+        if (root / p).is_dir():
+            die(f"{p} é uma pasta; peça emprestado só o arquivo que vai mudar.")
+    got, waiting = [], []
+    with locked_state() as st:
+        task = current_task(st, a.task)
+        for p in paths:
+            owner = owner_of(st, p, exclude_task=task)[1]
+            if not owner:
+                (waiting if do_claim(st, task, [p], root, queue=True) else got).append(p)
+                continue
+            if not owner.get("loan") and not has_touched(st, owner["task"], p):
+                lend_claim(st, p, task)
+                tell(st, owner["task"], f"{p} foi emprestado à tarefa {task} ({a.message}); você ainda não o tinha "
+                     "alterado. Não o edite agora: ele volta sozinho quando ela terminar")
+                print(f"{p}: emprestado por {owner['agent']} (tarefa {owner['task']}), que ainda não o alterou.")
+                got.append(p)
+                continue
+            do_claim(st, task, [p], root, queue=True)
+            waiting.append(p)
+            if owner.get("loan"):
+                print(f"{p}: já está emprestado à tarefa {owner['task']}; você entrou na fila.")
+                continue
+            if not any(r["task"] == task and r["path"] == p for r in st["requests"]):
+                st["requests"].append({"path": p, "task": task, "to": owner["task"],
+                                       "reason": a.message, "since": now()})
+                tell(st, owner["task"], f"a tarefa {task} pede {p} emprestado ({a.message}). Commite o que você já "
+                     f"fez nele e rode: scripts/agents lend {p} --to {task}")
+            print(f"{p}: {owner['agent']} (tarefa {owner['task']}) já o alterou; pedido enviado, e você está na fila.")
+        t = dict(st["tasks"][task])
+    wt = task_worktree(t)
+    if got:
+        sync = "" if a.no_sync or not wt or not wt.is_dir() else " " + sync_with_base(wt, refresh_base(base_of(t)))
+        print(f"pode editar: {', '.join(got)}.{sync}\n"
+              "Faça só a mudança pedida e rode o finish logo: o dono está sem o arquivo até lá.")
+    if waiting:
+        print("para ser avisado quando for seu, rode em segundo plano:\n"
+              f"  scripts/agents wait {' '.join(waiting)}")
+
+
+def cmd_lend(a):
+    """O dono empresta um arquivo seu. Ele volta quando a outra tarefa acabar."""
+    root = toplevel()
+    paths = [norm_path(p, root) for p in a.paths]
+    done = []
+    with locked_state() as st:
+        task = current_task(st, a.task)
+        wt = task_worktree(st["tasks"][task])
+        dirty = changed_files(wt) if wt and wt.is_dir() else []
+        for p in paths:
+            if wt and (wt / p).is_dir():
+                die(f"{p} é uma pasta; empreste só o arquivo.")
+            owner = owner_of(st, p)[1]
+            if not owner or owner["task"] != task:
+                die(f"{p} não é uma reserva da tarefa '{task}'.")
+            if owner.get("loan"):
+                die(f"{p} é emprestado da tarefa {owner['loan']['task']}; devolva com 'scripts/agents release {p}'.")
+            to = a.to or next((r["task"] for r in st["requests"] if r["path"] == p and r["to"] == task), None)
+            if not to:
+                die(f"ninguém pediu {p}; diga a quem emprestar com --to TAREFA.")
+            if to == task or st["tasks"].get(to, {}).get("status") != "active":
+                die(f"'{to}' não é outra tarefa ativa.")
+            if p in dirty:
+                die(f"{p} tem alterações não commitadas. Commite-as antes (só esse arquivo já basta): sem isso, "
+                    "o trabalho da outra tarefa não entra no seu worktree quando o arquivo voltar.")
+            lend_claim(st, p, to)
+            tell(st, to, f"{p} foi emprestado a você pela tarefa {task}. Faça só a mudança pedida e rode o finish")
+            done.append(f"{p} → {to}")
+    print("emprestado: " + ", ".join(done) + "\nNão edite até voltar. Para ser avisado, rode em segundo plano:\n"
+          f"  scripts/agents wait {' '.join(paths)}")
+
+
+def cmd_recall(a):
+    """O dono pega de volta um arquivo emprestado que a outra tarefa não alterou."""
+    root = toplevel()
+    paths = [norm_path(p, root) for p in a.paths]
+    with locked_state() as st:
+        task = current_task(st, a.task)
+        for p in paths:
+            c = st["claims"].get(p, {})
+            if c.get("loan", {}).get("task") != task:
+                die(f"{p} não é um arquivo que a tarefa '{task}' emprestou.")
+            if has_touched(st, c["task"], p):
+                die(f"a tarefa {c['task']} já alterou {p}; espere o finish dela: scripts/agents wait {p}")
+            st["claims"][p] = {**c["loan"], "returned": True}
+            tell(st, c["task"], f"a tarefa {task} pegou {p} de volta, porque você ainda não o tinha alterado")
+    print("de volta com você: " + ", ".join(paths))
+
+
+def cmd_release(a):
+    root = toplevel()
+    with locked_state() as st:
+        task = current_task(st, a.task)
+        paths = [norm_path(p, root) for p in a.paths] if a.paths else None
+        kept = [p for p, c in st["claims"].items() if c["task"] == task and c.get("loan")
+                and (paths is None or p in paths) and has_touched(st, task, p)]
+        if kept:
+            die("você alterou arquivo emprestado e ainda não publicou; rode o finish ou desfaça a mudança antes de "
+                "devolver:\n  " + "\n  ".join(kept))
+        drop_claims(st, task, paths)
+        st["queue"] = [q for q in st["queue"]
+                       if not (q["task"] == task and (paths is None or q["path"] in paths))]
+    print("liberado.")
+
+
+def cmd_who(a):
+    root = toplevel()
+    with locked_state(write=False) as st:
+        for p in a.paths:
+            p = norm_path(p, root)
+            claimed, info = owner_of(st, p)
+            if info:
+                loan = f", emprestado da tarefa {info['loan']['task']}" if info.get("loan") else ""
+                print(f"{p}: {info['agent']} (tarefa {info['task']}, reserva '{claimed}'{loan})")
+            else:
+                print(f"{p}: livre")
+
+
+def cmd_check(a):
+    root = toplevel()
+    with locked_state(write=a.auto_claim) as st:
+        task = current_task(st, a.task) if (a.task or os.environ.get("AGENT_TASK") or
+                                            any(t["worktree"] == str(root) and t["status"] == "active"
+                                                for t in st["tasks"].values())) else None
+        files = changed_files(root, staged=a.staged)
+        bad, unclaimed = [], []
+        for f in files:
+            claimed, info = owner_of(st, f, exclude_task=task)
+            if info:
+                bad.append(f"  {f}  ← reservado por {info['agent']} (tarefa {info['task']})")
+            elif task and not owner_of(st, f)[1]:
+                unclaimed.append(f)
+        # Arquivo sem reserva que outra tarefa ativa também alterou: dois lados
+        # mexendo no mesmo arquivo = conflito garantido no merge. Barrar agora.
+        if task and unclaimed:
+            for f, other in overlaps_with_others(st, task, unclaimed).items():
+                bad.append(f"  {f}  ← também alterado pela tarefa {other} (sem reserva)")
+                unclaimed.remove(f)
+        if task and a.auto_claim and unclaimed and not bad:
+            do_claim(st, task, unclaimed, root)
+        # Só o hook de commit grava o estado; o `check` à mão repete o aviso.
+        notices = take_notices(st, task)
+    show_notices(notices)
+    if bad:
+        die("você alterou arquivos de outra tarefa (reservados ou já alterados por ela):\n" + "\n".join(bad)
+            + "\nDesfaça essas mudanças ou entre na fila: scripts/agents claim --queue <arquivo>"
+            " e depois scripts/agents wait <arquivo>.", 2)
+    if unclaimed:
+        verb = "reservados automaticamente" if a.auto_claim else "alterados sem reserva (rode 'scripts/agents claim ...')"
+        print(f"{len(unclaimed)} arquivo(s) {verb}:\n  " + "\n  ".join(unclaimed))
+        if not a.auto_claim:
+            sys.exit(1)
+    print(f"ok: {len(files)} arquivo(s) alterado(s), nenhum conflito.")
+
+
+def cmd_status(a):
+    # A trava de state.lock cobre só a leitura do snapshot: `changed_files`,
+    # `predict_conflicts` e `overlaps_with_others` rodam fora dela, sem segurar
+    # o flock enquanto consultam git/worktrees. O quadro continua coerente com o
+    # estado do início do cálculo mesmo se outra operação o alterar no meio.
+    st = state_snapshot()
+    tasks = {k: v for k, v in st["tasks"].items() if a.all or v["status"] == "active"}
+    if not tasks:
+        print("Nenhuma tarefa ativa.")
+    for slug, t in tasks.items():
+        print(f"● {slug}  [{t['agent']}]  {t['status']}  desde {t['created']}")
+        print(f"    {t['title']}")
+        wt = task_worktree(t)
+        print(f"    {wt}  ({t['branch']})" if wt else "    (ainda sem worktree)")
+        claims = [p + (f" (emprestado de {c['loan']['task']})" if c.get("loan") else "")
+                  for p, c in st["claims"].items() if c["task"] == slug]
+        print(f"    reservas: {', '.join(claims) or '-'}")
+        lent = [f"{p} → {c['task']}" for p, c in st["claims"].items() if c.get("loan", {}).get("task") == slug]
+        if lent:
+            print(f"    emprestou: {', '.join(lent)}")
+        for r in open_requests(st):
+            if r["to"] == slug:
+                print(f"    ⚠ {r['task']} pede {r['path']} emprestado: {r['reason']}")
+        waiting = [q["path"] for q in st["queue"] if q["task"] == slug]
+        if waiting:
+            print(f"    na fila:  {', '.join(waiting)}")
+        if t["status"] == "active" and wt and wt.is_dir():
+            files = changed_files(wt)
+            clash = [f for f in files if owner_of(st, f, exclude_task=slug)[1]]
+            loose = [f for f in files if not owner_of(st, f)[1]]
+            print(f"    alterados: {len(files)}"
+                  + (f"  ⚠ {len(clash)} em reserva de outro agente: {', '.join(clash)}" if clash else "")
+                  + (f"  · {len(loose)} sem reserva" if loose else ""))
+            if t.get("branch") and wt != main_root() and not being_created(t):
+                base = base_of(t)
+                pred = predict_conflicts(wt, base)
+                if pred:
+                    print(f"    ⚠ conflito previsto com a {base}: {', '.join(pred)}")
+                mine = task_changes(t)
+                for f, other in sorted(overlaps_with_others(st, slug, mine).items()):
+                    print(f"    ⚠ {f} também alterado pela tarefa {other}")
+        print()
+
+
+def base_of(t):
+    """Base onde a tarefa é integrada. Branches de outras tarefas (agent/...) não
+    são base: tarefas antigas criadas com --base agent/... são integradas na main."""
+    b = t.get("base") or "main"
+    return "main" if b.startswith("agent/") else b
+
+
+def ensure_commit(smdir, sm, commit):
+    """Garante que o commit exista no clone do submódulo: busca na origin, no
+    checkout principal e nos outros worktrees. O commit de uma tarefa que ainda
+    não foi publicada só existe no worktree dela."""
+    def has(repo):
+        return run(["git", "cat-file", "-e", f"{commit}^{{commit}}"], repo).returncode == 0
+
+    if not commit or has(smdir):
+        return True
+    run(["git", "fetch", "-q", "origin"], smdir)
+    if has(smdir):
+        return True
+    root = main_root()
+    for other in [root] + [p for p, _, _ in git_worktrees(root)]:
+        source = other / sm
+        if source.resolve() == smdir.resolve() or not (source / ".git").exists() or not has(source):
+            continue
+        run(["git", "fetch", "-q", str(source), commit], smdir)
+        if has(smdir):
+            return True
+    return False
+
+
+def task_changes(t):
+    """Arquivos que a tarefa alterou em relação à base: commits da branch e
+    alterações não commitadas, incluindo os de dentro dos submódulos."""
+    wt = task_worktree(t)
+    if not t.get("branch") or not wt or not wt.is_dir() or wt == main_root() or being_created(t):
+        return set()
+    base = base_of(t)
+    files = set(changed_files(wt))
+    mb = run(["git", "merge-base", base, "HEAD"], wt).stdout.strip()
+    if not mb:
+        return files
+    subs = set(submodule_paths(wt))
+    for p in run(["git", "diff", "--name-only", mb, "HEAD"], wt).stdout.split():
+        if p not in subs:
+            files.add(p)
+            continue
+        old = run(["git", "rev-parse", f"{mb}:{p}"], wt).stdout.strip()
+        smdir = wt / p
+        if (smdir / ".git").exists() and ensure_commit(smdir, p, old):
+            files.update(f"{p}/{f}" for f in run(["git", "diff", "--name-only", old, "HEAD"], smdir).stdout.split())
+    return files
+
+
+def predict_conflicts(wt, ref):
+    """Simula `git merge <ref>` no worktree sem tocar em nada (git merge-tree).
+    Devolve a lista de arquivos que dariam conflito, inclusive dentro de submódulos
+    e alterações não commitadas que o merge sobrescreveria."""
+    out = []
+    r = run(["git", "merge-tree", "--write-tree", "--name-only", "--no-messages", "HEAD", ref], wt)
+    subs = set(submodule_paths(wt))
+    if r.returncode == 1:
+        for name in r.stdout.splitlines()[1:]:
+            if name not in subs:
+                out.append(name)
+                continue
+            ours = run(["git", "rev-parse", f"HEAD:{name}"], wt).stdout.strip()
+            theirs = run(["git", "rev-parse", f"{ref}:{name}"], wt).stdout.strip()
+            smdir = wt / name
+            if not ((smdir / ".git").exists() and ensure_commit(smdir, name, theirs)):
+                out.append(name)
+                continue
+            m = run(["git", "merge-tree", "--write-tree", "--name-only", "--no-messages", ours, theirs], smdir)
+            if m.returncode == 1:
+                out.extend(f"{name}/{f}" for f in m.stdout.splitlines()[1:])
+    elif r.returncode != 0:
+        out.append(f"(não foi possível simular: {(r.stderr or r.stdout).strip()})")
+    # Alterações locais não commitadas que o merge tocaria.
+    mb = run(["git", "merge-base", ref, "HEAD"], wt).stdout.strip()
+    incoming = set(run(["git", "diff", "--name-only", mb, ref], wt).stdout.split()) if mb else set()
+    dirty = set(changed_files(wt))
+    for f in sorted(dirty & incoming):
+        out.append(f"{f} (alteração não commitada)")
+    return sorted(dict.fromkeys(out))
+
+
+def overlaps_with_others(state, task, files):
+    """{arquivo: tarefa} para arquivos desta lista que outra tarefa ativa também alterou."""
+    hits = {}
+    for slug, t in state["tasks"].items():
+        if slug == task or t["status"] != "active":
+            continue
+        theirs = task_changes(t)
+        for f in files:
+            if f in theirs:
+                hits.setdefault(f, slug)
+    return hits
+
+
+def merge_into(wt, ref):
+    """`git merge <ref>` no worktree, resolvendo sozinho conflitos que são só de
+    ponteiro de submódulo (junta os dois commits dentro do submódulo).
+    Levanta MergeError, já com o merge abortado, se sobrar conflito real."""
+    subs = submodule_paths(wt)
+    # Os commits que <ref> aponta nos submódulos podem não existir no clone do
+    # submódulo deste worktree: buscar antes evita "commits not present".
+    for sm in subs:
+        smdir = wt / sm
+        new = run(["git", "rev-parse", f"{ref}:{sm}"], wt).stdout.strip()
+        cur = run(["git", "rev-parse", f"HEAD:{sm}"], wt).stdout.strip()
+        if new and new != cur and (smdir / ".git").exists():
+            ensure_commit(smdir, sm, new)
+    r = run(["git", "merge", "--no-edit", "--no-verify", ref], wt)
+    if r.returncode == 0:
+        return
+    unmerged = run(["git", "diff", "--name-only", "--diff-filter=U"], wt).stdout.split()
+    if not unmerged or any(u not in subs for u in unmerged):
+        run(["git", "merge", "--abort"], wt)
+        raise MergeError(f"conflito ao trazer {ref}:\n  " + "\n  ".join(unmerged or [(r.stderr or r.stdout).strip()]))
+    for sm in unmerged:
+        theirs = g(wt, "rev-parse", f":3:{sm}")
+        smdir = wt / sm
+        m = run(["git", "merge", "--no-edit", "--no-verify", theirs], smdir)
+        if m.returncode != 0:
+            files = run(["git", "diff", "--name-only", "--diff-filter=U"], smdir).stdout.split()
+            run(["git", "merge", "--abort"], smdir)
+            run(["git", "merge", "--abort"], wt)
+            raise MergeError(f"conflito dentro do submódulo {sm}:\n  " + "\n  ".join(f"{sm}/{f}" for f in files))
+        g(wt, "add", sm)
+    g(wt, "commit", "--no-edit", "--no-verify")
+
+
+def sync_with_base(wt, base):
+    """Traz a base para o worktree da tarefa e atualiza os submódulos afetados."""
+    if run(["git", "merge-base", "--is-ancestor", base, "HEAD"], wt).returncode == 0:
+        return f"seu worktree já contém a {base}."
+    predicted = predict_conflicts(wt, base)
+    if predicted:
+        return (f"NÃO trouxe a {base} porque daria conflito em:\n  " + "\n  ".join(predicted)
+                + f"\nNada foi alterado no seu worktree. Rode 'git merge {base}' e resolva esses arquivos"
+                " antes de continuar.")
+    old = submodule_links(wt)
+    try:
+        merge_into(wt, base)
+    except MergeError as e:
+        return (f"não consegui trazer a {base} sozinho: {e}\n"
+                f"Rode 'git merge {base}' no worktree e resolva.")
+    notes = update_merged_submodules(wt, old, base)
+    return f"a {base} foi trazida para o seu worktree." + "".join(f"\n  aviso: {n}" for n in notes)
+
+
+def submodule_links(wt):
+    """Commit para o qual o superprojeto aponta em cada submódulo (antes de um merge)."""
+    return {sm: run(["git", "rev-parse", f"HEAD:{sm}"], wt).stdout.strip() for sm in submodule_paths(wt)}
+
+
+def update_merged_submodules(wt, old, base):
+    """Depois de um merge no superprojeto, leva o checkout de cada submódulo
+    cujo ponteiro mudou para o commit novo.
+
+    O merge só muda o ponteiro; o checkout do submódulo continua no commit
+    antigo, e o build e os testes usariam o código antigo. Um submódulo sem
+    commits próprios só avança; um com commits da tarefa recebe um merge.
+    Devolve avisos para o que precisa de mão."""
+    notes = []
+    for sm, before in old.items():
+        # Vazio se a base removeu o submódulo.
+        new = run(["git", "rev-parse", "--verify", "-q", f"HEAD:{sm}"], wt).stdout.strip()
+        smdir = wt / sm
+        if not new or new == before or not (smdir / ".git").exists():
+            continue
+        head = run(["git", "rev-parse", "HEAD"], smdir).stdout.strip()
+        if head == new:
+            continue
+        if run(["git", "status", "--porcelain"], smdir).stdout.strip():
+            notes.append(f"{sm}: tem alterações não commitadas; rode 'git submodule update {sm}' ou faça merge à mão")
+            continue
+        if not ensure_commit(smdir, sm, new):
+            notes.append(f"{sm}: não achei o commit {new[:12]} no GitHub nem nos outros worktrees; o checkout ficou"
+                         f" no antigo. Publique o commit e rode 'git submodule update {sm}'")
+            continue
+        if head == before or run(["git", "merge-base", "--is-ancestor", head, new], smdir).returncode == 0:
+            r = run(["git", "checkout", "-q", new], smdir)
+            if r.returncode != 0:
+                notes.append(f"{sm}: não consegui levar o checkout para {new[:12]}; rode 'git submodule update {sm}'"
+                             f" ({(r.stderr or r.stdout).strip()})")
+        elif run(["git", "merge", "--no-edit", "--no-verify", new], smdir).returncode != 0:
+            run(["git", "merge", "--abort"], smdir)
+            notes.append(f"{sm}: conflito entre seus commits e a {base}; faça o merge à mão")
+    return notes
+
+
+def cmd_conflicts(a):
+    """Prevê, sem alterar nada, os conflitos da tarefa com a base e com as outras tarefas."""
+    st = state_snapshot()
+    task = current_task(st, a.task)
+    t = st["tasks"][task]
+    wt, base = task_worktree(t), base_of(t)
+    if not wt:
+        die(f"a tarefa '{task}' ainda não tem worktree; não há o que comparar.")
+    pred = predict_conflicts(wt, base)
+    others = overlaps_with_others(st, task, task_changes(t))
+    if not pred and not others:
+        print(f"ok: nenhum conflito previsto com a {base} nem com outras tarefas.")
+        return
+    if pred:
+        print(f"conflito previsto ao trazer a {base}:\n  " + "\n  ".join(pred))
+    for f, other in sorted(others.items()):
+        print(f"risco: {f} também foi alterado pela tarefa {other}")
+    sys.exit(2)
+
+
+def refresh_base(base):
+    """Busca a base no GitHub e devolve o ref mais recente para partir dela.
+
+    Se a origin estiver à frente, avança a base local (fast-forward) para que
+    todos partam do mesmo ponto; se não der (alterações locais no checkout),
+    usa origin/<base> diretamente. Sem remoto, ou se divergirem, usa a local."""
+    root = main_root()
+    if "origin" not in run(["git", "remote"], root).stdout.split():
+        return base
+    if run(["git", "fetch", "-q", "origin", base], root).returncode != 0:
+        return base
+    remote, local = f"refs/remotes/origin/{base}", f"refs/heads/{base}"
+    r_sha = run(["git", "rev-parse", remote], root).stdout.strip()
+    l_sha = run(["git", "rev-parse", local], root).stdout.strip()
+    if not r_sha or r_sha == l_sha:
+        return base
+    if run(["git", "merge-base", "--is-ancestor", local, remote], root).returncode != 0:
+        return base  # local à frente (ou divergiu): a local é a referência
+    co = checkout_of(base)
+    if co:
+        if run(["git", "merge", "--ff-only", "--no-verify", remote], co).returncode != 0:
+            return f"origin/{base}"
+    else:
+        run(["git", "update-ref", local, r_sha, l_sha], root)
+    return base
+
+
+def wait_for_claims(task, paths, timeout=0, interval=5):
+    """Bloqueia até todos os caminhos serem desta tarefa. Devolve a tarefa e os
+    caminhos obtidos.
+
+    Um caminho que saiu da fila sem virar reserva foi solto com `release`
+    (a fila só perde entradas da tarefa ativa quando ela as recebe ou solta):
+    deixa de ser esperado, e a espera continua pelos outros."""
+    deadline = time.monotonic() + timeout if timeout else None
+    announced, dropped = False, []
+    while True:
+        with locked_state() as st:
+            t = st["tasks"].get(task)
+            if not t or t["status"] != "active":
+                die(f"a tarefa '{task}' não está mais ativa; parei de esperar.", 3)
+            missing = [p for p in paths if st["claims"].get(p, {}).get("task") != task]
+            queued = {q["path"] for q in st["queue"] if q["task"] == task}
+            before, dropped = dropped, [p for p in missing if p not in queued]
+            missing = [p for p in missing if p in queued]
+            blockers = {}
+            for p in missing:
+                claimed, info = owner_of(st, p, exclude_task=task)
+                ahead = queued_ahead(st, task, p)
+                who = info or ahead
+                if who:
+                    blockers[p] = f"{who['agent']}/{who['task']}" + ("" if info else " (fila)")
+        if dropped and dropped != before:
+            print("não espero mais (solto com release): " + ", ".join(dropped), flush=True)
+        if not missing:
+            return t, [p for p in paths if p not in dropped]
+        if not announced:
+            print("esperando: " + ", ".join(f"{p} ← {b}" for p, b in blockers.items()), flush=True)
+            announced = True
+        if deadline and time.monotonic() > deadline:
+            die("tempo esgotado; ainda ocupado: " + ", ".join(f"{p} ← {b}" for p, b in blockers.items())
+                + "\nVocê continua na fila.", 4)
+        time.sleep(interval)
+
+
+def cmd_wait(a):
+    """Espera até todas as reservas pedidas serem desta tarefa, depois sincroniza
+    o worktree com a base. Feito para rodar em segundo plano: termina sozinho e
+    avisa a IA, sem o usuário precisar lembrá-la."""
+    root = toplevel()
+    paths = [norm_path(p, root) for p in a.paths]
+    with locked_state() as st:
+        task = current_task(st, a.task)
+        do_claim(st, task, paths, root, queue=True)
+        notices = take_notices(st, task)
+    show_notices(notices)
+    t, got = wait_for_claims(task, paths, a.timeout, a.interval)
+    if not got:
+        die(f"tudo o que a tarefa '{task}' esperava foi solto com release; nada foi reservado.", 5)
+    msg = f"LIBERADO para a tarefa '{task}': {', '.join(got)}."
+    wt = task_worktree(t)
+    if not a.no_sync and wt and wt.is_dir():
+        msg += " " + sync_with_base(wt, refresh_base(base_of(t)))
+    print(msg + "\nPode continuar o trabalho que dependia disso.", flush=True)
+
+
+class MergeError(Exception):
+    pass
+
+
+def run(cmd, cwd, shell=False, capture=True):
+    """Roda um comando com o ambiente git limpo (seguro dentro de hooks)."""
+    env = {k: v for k, v in os.environ.items() if k not in GIT_REPO_ENV}
+    return subprocess.run(cmd, cwd=cwd, text=True, shell=shell, env=env,
+                          capture_output=capture, encoding="utf-8", errors="replace")
+
+
+def g(cwd, *args):
+    r = run(["git", *args], cwd)
+    if r.returncode != 0:
+        raise MergeError(f"git {' '.join(args)} (em {cwd}) falhou:\n{(r.stderr or r.stdout).strip()}")
+    return r.stdout.strip()
+
+
+def checkout_of(branch):
+    """Pasta onde a branch está em checkout (checkout principal ou worktree), ou None."""
+    cur = None
+    for line in g(main_root(), "worktree", "list", "--porcelain").splitlines():
+        if line.startswith("worktree "):
+            cur = line[9:]
+        elif line == f"branch refs/heads/{branch}":
+            return Path(cur)
+    return None
+
+
+def unlinked_submodules(wt):
+    """Submódulos cujo checkout não é o commit que o superprojeto aponta.
+
+    `changed_files` ignora esses caminhos de propósito, então um commit feito
+    dentro do submódulo sem commitar o ponteiro não aparece como alteração."""
+    return [sm for sm in submodule_paths(wt)
+            if (wt / sm / ".git").exists()
+            and run(["git", "diff", "--quiet", "HEAD", "--", sm], wt).returncode != 0]
+
+
+def unsaved_submodules(wt):
+    """Submódulos com commits que só existem neste worktree. Removê-lo apaga os
+    repositórios de submódulo dele, com esses commits.
+
+    Estão a salvo os commits do GitHub e os alcançados pelo ponteiro do
+    superprojeto, se outro checkout também tiver o commit apontado: o ponteiro
+    sozinho não guarda o conteúdo. Um checkout só atrasado não perde nada."""
+    out = []
+    others = [main_root()] + [p for p, _, _ in git_worktrees(main_root()) if p.resolve() != wt.resolve()]
+    for sm in submodule_paths(wt):
+        smdir = wt / sm
+        if not (smdir / ".git").exists():
+            continue
+        has = lambda repo, commit: (repo / ".git").exists() and \
+            run(["git", "cat-file", "-e", f"{commit}^{{commit}}"], repo).returncode == 0
+        known = ["--remotes"]
+        link = run(["git", "rev-parse", "--verify", "-q", f"HEAD:{sm}"], wt).stdout.strip()
+        # Depois de um merge à mão o commit apontado pode ainda não estar neste clone.
+        if link and has(smdir, link) and any(has(o / sm, link) for o in others):
+            known.append(link)
+        r = run(["git", "rev-list", "--max-count=1", "HEAD", "--branches", "--not", *known], smdir)
+        if r.returncode != 0 or r.stdout.strip():  # na dúvida, não remover
+            out.append(sm)
+    return out
+
+
+def default_tests(wt, base):
+    """Comandos de teste do finish: o que existir no worktree (frontend, se ainda houver, e Rust)."""
+    cmds = []
+    if (wt / "package.json").exists():
+        cmds.append("npm run build")
+    if (wt / "src-tauri" / "Cargo.toml").exists():
+        cmds.append("cargo test --manifest-path src-tauri/Cargo.toml")
+    elif (wt / "Cargo.toml").exists():
+        cmds.append("cargo test")
+    return cmds or ["cargo test --workspace"]
+
+
+def merge_task(t, a):
+    """Integra a branch da tarefa na base. Só toca a base se tudo der certo."""
+    root, wt, base, branch = main_root(), task_worktree(t), base_of(t), t["branch"]
+    if not wt:
+        raise MergeError("a tarefa ainda não tem worktree, então não há o que integrar; para encerrá-la: "
+                         "scripts/agents finish <slug> --no-merge")
+    if not branch or not wt.is_dir() or wt == root:
+        raise MergeError("a tarefa não tem worktree próprio (foi criada com --here?); faça o merge à mão.")
+    dirty = changed_files(wt)
+    if dirty:
+        raise MergeError("há alterações não commitadas no worktree; commite antes:\n  " + "\n  ".join(dirty))
+    # Commits feitos dentro de um submódulo só entram na base pelo ponteiro
+    # commitado no superprojeto. Sem ele o finish não teria nada a integrar e,
+    # ao remover o worktree, apagaria os repositórios de submódulo dele com
+    # esses commits.
+    unlinked = unlinked_submodules(wt)
+    if unlinked:
+        raise MergeError("submódulos com commits que o superprojeto ainda não aponta; commite o ponteiro antes "
+                         "(git add <submódulo> && git commit) ou, se o checkout só ficou atrasado depois de um merge, "
+                         "rode 'git submodule update <submódulo>':\n  " + "\n  ".join(unlinked))
+    # Submódulos da base e da tarefa: a tarefa pode ter renomeado um caminho.
+    subs = set(submodule_paths(root)) | set(submodule_paths(wt))
+    push = not a.no_push
+
+    # 1) Trazer a base atual para a branch da tarefa.
+    latest = refresh_base(base)
+    print(f"→ trazendo {latest} para {branch}")
+    before = submodule_links(wt)
+    try:
+        if latest != base:
+            merge_into(wt, latest)
+        merge_into(wt, base)
+    except MergeError as e:
+        raise MergeError(f"{e}\nResolva no worktree (git merge {base}) e rode finish de novo.")
+    # O merge só muda os ponteiros: os checkouts dos submódulos que a base
+    # avançou (trabalho de outras tarefas) ficariam no código antigo, e os
+    # testes e o build rodariam contra ele.
+    notes = update_merged_submodules(wt, before, base)
+    if notes:
+        raise MergeError("não consegui atualizar submódulos trazidos da base:\n  " + "\n  ".join(notes)
+                         + "\nResolva no worktree e rode finish de novo. Nada foi publicado.")
+
+    # Um caminho antigo de submódulo renomeado aparece no diff mas não existe
+    # mais no worktree; só os que existem são publicados.
+    changed = [p for p in g(wt, "diff", "--name-only", base, "HEAD").splitlines()
+               if p in subs and (wt / p).is_dir()]
+
+    # 2) Cada submódulo alterado precisa conter a main dele (para o push ser fast-forward).
+    if push:
+        for sm in changed:
+            smdir = wt / sm
+            print(f"→ {sm}: juntando origin/main do submódulo")
+            g(smdir, "fetch", "-q", "origin")
+            m = run(["git", "merge", "--no-edit", "--no-verify", "origin/main"], smdir)
+            if m.returncode != 0:
+                run(["git", "merge", "--abort"], smdir)
+                raise MergeError(f"conflito entre a tarefa e origin/main em {sm}; resolva à mão.")
+            if g(wt, "status", "--porcelain", "--", sm):
+                g(wt, "add", sm)
+                g(wt, "commit", "--no-verify", "-m", f"Atualiza {sm} com a main do submódulo")
+
+    # 3) Testes no worktree da tarefa (com a base já incorporada).
+    if not a.no_test:
+        own = a.test_cmd or os.environ.get("BARITONE_AGENTS_TEST")
+        for cmd in [own] if own else default_tests(wt, base):
+            print(f"→ testes: {cmd}", flush=True)
+            if run(cmd, wt, shell=True, capture=False).returncode != 0:
+                raise MergeError(f"os testes falharam ({cmd}); nada foi enviado para {base}. "
+                                 "Corrija na tarefa e rode finish de novo.")
+
+    # 3b) Testes (ou o próprio merge) podem gerar artefatos ou alterar arquivos,
+    #     como um Cargo.lock regenerado. Revalidar antes de publicar: depois de
+    #     publicado o merge, a base e os submódulos já avançaram.
+    dirty = changed_files(wt)
+    if dirty:
+        raise MergeError("o worktree ficou com alterações não commitadas antes de publicar; "
+                         "commite ou remova e rode finish de novo:\n  " + "\n  ".join(dirty))
+
+    # 4a) Antes de publicar qualquer coisa, garantir que a base vai poder avançar:
+    #     alterações locais não commitadas no checkout da base que tocam os mesmos
+    #     arquivos fariam o fast-forward falhar depois dos pushes dos submódulos.
+    co = checkout_of(base)
+    if co:
+        incoming = set(g(co, "diff", "--name-only", "HEAD", g(wt, "rev-parse", "HEAD")).splitlines())
+        local = set(g(co, "diff", "--name-only", "HEAD").splitlines()) - subs
+        clash = sorted(incoming & local)
+        if clash:
+            raise MergeError(f"{co} tem alterações não commitadas nos mesmos arquivos que a tarefa muda:\n  "
+                             + "\n  ".join(clash)
+                             + "\nCommite ou descarte essas alterações lá e rode finish de novo. Nada foi publicado.")
+
+    # 4) Publicar os submódulos antes do superprojeto apontar para eles.
+    if push:
+        for sm in changed:
+            print(f"→ {sm}: push para origin/main")
+            g(wt / sm, "push", "-q", "origin", "HEAD:refs/heads/main")
+
+    # 5) Avançar a base (fast-forward) para a branch da tarefa.
+    new = g(wt, "rev-parse", "HEAD")
+    co = checkout_of(base)
+    if co:
+        old_links = {sm: run(["git", "rev-parse", f"HEAD:{sm}"], co).stdout.strip() for sm in changed}
+        print(f"→ {base}: fast-forward em {co}")
+        r = run(["git", "merge", "--ff-only", "--no-verify", new], co)
+        if r.returncode != 0:
+            raise MergeError(f"não consegui avançar {base} em {co}:\n{(r.stderr or r.stdout).strip()}\n"
+                             "(alterações locais nos mesmos arquivos, ou a base andou: rode finish de novo)")
+        # Atualizar os submódulos do checkout que não estão em uso.
+        for sm in changed:
+            smco = co / sm
+            if not (smco / ".git").exists():
+                continue
+            head = run(["git", "rev-parse", "HEAD"], smco).stdout.strip()
+            busy = run(["git", "status", "--porcelain"], smco).stdout.strip()
+            if head == old_links[sm] and not busy:
+                run(["git", "fetch", "-q", str(wt / sm), "HEAD"], smco)
+                run(["git", "submodule", "update", "--", sm], co)
+            else:
+                print(f"  aviso: {co / sm} tem trabalho local; não atualizei (rode 'git submodule update {sm}' depois)")
+    else:
+        if run(["git", "merge-base", "--is-ancestor", base, new], root).returncode != 0:
+            raise MergeError(f"{base} andou durante o merge; rode finish de novo.")
+        g(root, "update-ref", f"refs/heads/{base}", new)
+
+    # 6) Publicar o superprojeto.
+    if push:
+        print(f"→ push de {base} para origin")
+        r = run(["git", "push", "-q", "origin", f"refs/heads/{base}:refs/heads/{base}"], root)
+        if r.returncode != 0:
+            print(f"  aviso: push de {base} falhou (a {base} local já tem o merge):\n  {(r.stderr or r.stdout).strip()}",
+                  file=sys.stderr)
+            return False
+    return True
+
+
+def cmd_finish(a):
+    # O worktree da tarefa pode ser removido no fim; trabalhar a partir do
+    # checkout principal evita ficar com o diretório atual apagado.
+    os.chdir(main_root())
+    with locked_state(write=False) as st:
+        t = dict(st["tasks"].get(a.slug) or die(f"tarefa '{a.slug}' não existe"))
+    if t["status"] != "active" and (t.get("merged") or a.no_merge):
+        die(f"a tarefa '{a.slug}' já está {t['status']}"
+            + (" e integrada" if t.get("merged") else ""))
+    merged = pushed_ok = False
+    if not a.no_merge:
+        # Um merge por vez: duas tarefas terminando juntas não disputam a base.
+        with _open_lock(state_dir() / "merge.lock") as lock:
+            _lock(lock, True)
+            try:
+                pushed_ok = merge_task(t, a)
+                merged = True
+            except MergeError as e:
+                die(f"merge não feito: {e}\nA tarefa continua ativa e as reservas foram mantidas.", 3)
+            finally:
+                _unlock(lock)
+    kept_dirty = []
+    with locked_state() as st:
+        # Relida na trava: um `start --wait` pode ter criado o worktree desde a primeira leitura.
+        wt = task_worktree(st["tasks"][a.slug])
+        # Depois de um merge o worktree não serve mais: remove, a menos que peçam --keep.
+        remove = bool((a.remove or merged) and not a.keep and wt and wt != main_root())
+        if remove and wt.is_dir():
+            dirty = changed_files(wt)
+            if dirty and not a.force:
+                if not merged:
+                    die(f"o worktree tem {len(dirty)} alteração(ões) não commitada(s); commite ou use --force")
+                # O merge já foi publicado: não apagar trabalho sem aval. A
+                # tarefa termina integrada, as reservas são liberadas e o
+                # worktree sujo fica para o usuário (ou para o gc) depois.
+                kept_dirty = dirty
+                remove = False
+            if remove:
+                # Com merge, merge_task já exigiu os ponteiros antes de publicar.
+                unsaved = [] if merged or a.force else unsaved_submodules(wt)
+                if unsaved:
+                    die("há commits em submódulo que só existem neste worktree e seriam apagados com ele; commite o "
+                        "ponteiro e rode finish sem --no-merge, ou use --force para descartá-los:\n  "
+                        + "\n  ".join(unsaved))
+        # Persistir o estado antes de remover o worktree: se o git falhar na
+        # remoção (ou o merge já tiver publicado), a tarefa não fica ativa para
+        # sempre segurando reservas e a fila.
+        drop_claims(st, a.slug, how="já na main" if merged else "sem publicar mudanças")
+        st["tasks"][a.slug].update(status="done", finished=now(), merged=merged)
+    if remove and wt.is_dir():
+        # --force é necessário porque git recusa remover worktrees com submódulos.
+        git("worktree", "remove", "--force", str(wt), cwd=main_root())
+    print(f"Tarefa '{a.slug}' concluída; reservas liberadas."
+          + (f" Merge feito em {base_of(t)}." if merged else "")
+          + (" Worktree removido." if remove else "")
+          + (" Ela não tinha worktree." if not wt else ""))
+    if kept_dirty:
+        print(f"aviso: o merge foi publicado em {base_of(t)}, mas o worktree {wt} foi mantido porque tem "
+              f"{len(kept_dirty)} alteração(ões) não commitada(s) ({', '.join(kept_dirty)}); "
+              "commite ou descarte e rode 'scripts/agents gc --apply' depois.")
+    if merged and not a.no_push and pushed_ok and t.get("branch"):
+        with locked_state(write=False) as st:
+            gone = prune_branches(st, apply=True, only=t["branch"])
+        if gone:
+            print("branches integradas apagadas: " + ", ".join(gone))
+    auto_gc()
+    if merged and not a.no_push and not pushed_ok:
+        sys.exit(1)
+
+
+def last_activity(wt):
+    """Último sinal de vida do worktree: arquivos alterados, HEAD movido, último commit."""
+    times = []
+    for f in changed_files(wt):
+        try:
+            times.append((wt / f).stat().st_mtime)
+        except OSError:
+            pass
+    gd = run(["git", "rev-parse", "--absolute-git-dir"], wt).stdout.strip()
+    for name in ("logs/HEAD", "HEAD"):
+        try:
+            times.append((Path(gd) / name).stat().st_mtime)
+            break
+        except OSError:
+            pass
+    ct = run(["git", "log", "-1", "--format=%ct"], wt).stdout.strip()
+    if ct:
+        times.append(int(ct))
+    return max(times) if times else 0
+
+
+def is_ancestor(commit, ref, cwd):
+    return bool(commit) and run(["git", "merge-base", "--is-ancestor", commit, ref], cwd).returncode == 0
+
+
+def git_worktrees(root):
+    """[(caminho, branch ou '', HEAD)] de todos os worktrees, menos o checkout principal."""
+    out, cur = [], {}
+    for line in g(root, "worktree", "list", "--porcelain").splitlines() + [""]:
+        if not line:
+            if cur.get("path") and Path(cur["path"]) != root:
+                out.append((Path(cur["path"]), cur.get("branch", ""), cur.get("head", "")))
+            cur = {}
+        elif line.startswith("worktree "):
+            cur["path"] = line[9:]
+        elif line.startswith("HEAD "):
+            cur["head"] = line[5:]
+        elif line.startswith("branch refs/heads/"):
+            cur["branch"] = line[18:]
+    return out
+
+
+def worktree_owner(st, path):
+    """Slug da tarefa dona desta pasta, ou None. Uma tarefa ativa tem preferência
+    sobre uma concluída que usou a mesma pasta; a que ainda não registrou a pasta
+    (esperando reservas) é dona da que o `start` vai criar para ela."""
+    key, owner = path.resolve(), None
+    for slug, t in st["tasks"].items():
+        active = t["status"] == "active"
+        wt = t.get("worktree") or (worktrees_dir() / slug if active else None)
+        if wt and Path(wt).resolve() == key:
+            if active:
+                return slug
+            owner = slug
+    return owner
+
+
+def plan_gc(st, idle_min, safe_only=False):
+    """Classifica cada worktree/tarefa. Devolve lista de ações:
+    (tipo, slug_ou_None, caminho, motivo). Nunca propõe remover algo com
+    alterações não commitadas, nem trabalho que não esteja na main ou em outra
+    branch, nem commits de submódulo que só existam ali."""
+    root = main_root()
+    actions, seen = [], set()
+    nowt = time.time()
+    for path, branch, head in git_worktrees(root):
+        slug = worktree_owner(st, path)
+        seen.add(slug)
+        t = st["tasks"].get(slug) if slug else None
+        active = bool(t) and t["status"] == "active"
+        if active and (safe_only or being_created(t)):
+            continue
+        if not path.exists():
+            actions.append(("prune", slug, path, "pasta não existe mais"))
+            continue
+        base = base_of(t) if t else "main"
+        idle = int((nowt - last_activity(path)) / 60)
+        if safe_only and t is None and idle < UNOWNED_GRACE_MIN:
+            continue  # pode ser de alguém que acabou de criar
+        dirty = changed_files(path)
+        in_base = is_ancestor(head, base, root)
+        holders = [k for k, o in st["tasks"].items()
+                   if k != slug and o.get("branch") and o["branch"] != branch
+                   and is_ancestor(head, o["branch"], root)
+                   and (o["status"] == "active" or not o.get("merged"))]
+        tag = f"{slug or '(fora do agents)'} em {path} (parado há {idle} min"
+        if dirty:
+            if not active or idle >= idle_min:
+                actions.append(("keep", slug, path, f"{tag}, {len(dirty)} arquivo(s) não commitado(s)): "
+                                "precisa de alguém para commitar ou descartar; não mexi"))
+            continue
+        if active and idle < idle_min:
+            continue  # agente trabalhando
+        unsaved = unsaved_submodules(path)
+        if unsaved:
+            actions.append(("keep", slug, path, f"{tag}): commits em submódulo que só existem neste worktree "
+                            f"({', '.join(unsaved)}): commite o ponteiro e rode finish, ou descarte; não mexi"))
+            continue
+        if active and (in_base or holders):
+            actions.append(("stale", slug, path, f"{tag}): tarefa ativa sem nada a integrar; se o agente "
+                            f"parou, rode: scripts/agents finish {slug} --no-merge --remove"))
+        elif in_base:
+            actions.append(("remove", slug, path, f"{tag}): o trabalho já está na {base}"))
+        elif holders:
+            actions.append(("remove", slug, path, f"{tag}): os commits já estão na branch da tarefa "
+                            f"{holders[0]}, que vai levá-los para a {base}"))
+        elif safe_only:
+            continue
+        elif t and (not active or t.get("finish_requested")):
+            actions.append(("finish", slug, path, f"{tag}): concluída mas nunca integrada "
+                            "(finish rodou com uma cópia antiga do script)"))
+        elif t:
+            actions.append(("stale", slug, path, f"{tag}): tem commits fora da {base}; "
+                            f"se o agente parou, rode: scripts/agents finish {slug}"))
+        else:
+            actions.append(("keep", None, path, f"{tag}): commits que não estão em nenhuma branch "
+                            "conhecida; não mexi"))
+    # Tarefas ativas sem worktree (pasta apagada à mão): segurando reservas para sempre.
+    for k, t in st["tasks"].items():
+        if t["status"] == "active" and k not in seen and not being_created(t) and t.get("branch") and t.get("worktree") \
+                and Path(t["worktree"]).resolve() != root and not Path(t["worktree"]).exists():
+            actions.append(("release", k, Path(t["worktree"]), f"{k}: ativa mas o worktree sumiu; "
+                            "libero as reservas (a branch continua)"))
+    # Tarefas concluídas cuja branch já chegou à main: marcar como integradas.
+    for k, t in st["tasks"].items():
+        if t["status"] != "active" and not t.get("merged") and t.get("branch") and \
+                is_ancestor(run(["git", "rev-parse", "--verify", "-q", t["branch"]], root).stdout.strip(),
+                            base_of(t), root):
+            actions.append(("mark", k, None, f"{k}: a branch já está na {base_of(t)}; marco como integrada"))
+    return actions
+
+
+def apply_gc(actions, verbose=True):
+    """Executa o plano. Ele foi feito em outra trava e pode estar velho: o dono de
+    cada pasta é conferido de novo, e a de uma tarefa ativa nunca é removida."""
+    root = main_root()
+    removed = []
+    with locked_state() as st:
+        for kind, slug, path, why in actions:
+            t = st["tasks"].get(slug) if slug else None
+            if kind == "prune":
+                run(["git", "worktree", "prune"], root)
+            elif kind == "remove":
+                if worktree_owner(st, path) != slug or (t and t["status"] == "active"):
+                    continue  # ganhou dono, ou a tarefa recomeçou, desde a análise
+                if not path.exists() or changed_files(path) or unsaved_submodules(path):  # mudou desde a análise
+                    continue
+                if run(["git", "worktree", "remove", "--force", str(path)], root).returncode != 0:
+                    continue
+                removed.append(path)
+                if t:
+                    sha = run(["git", "rev-parse", "--verify", "-q", t["branch"]], root).stdout.strip()
+                    merged = is_ancestor(sha, base_of(t), root)
+                    t.update(status="done", merged=merged or t.get("merged", False),
+                             finished=t.get("finished") or now(), cleaned=now())
+            elif kind == "release":
+                if not t or t["status"] != "active" or being_created(t) or path.exists():
+                    continue
+                t.update(status="abandoned", finished=now())
+            elif kind == "mark":
+                if not t or t["status"] == "active":
+                    continue
+                t["merged"] = True
+            if kind in ("remove", "release") and slug:
+                drop_claims(st, slug)
+            if verbose and kind in ("prune", "remove", "release", "mark"):
+                print(f"  ✓ {why}")
+    return removed
+
+
+def prune_branches(st, apply, only=None):
+    """Branches agent/* já integradas (no GitHub e locais, no superprojeto e nos
+    submódulos). Nunca toca branch de tarefa ativa nem branch com commits fora
+    da main. Devolve a lista de descrições; com apply=True apaga."""
+    root = main_root()
+    active = {t["branch"] for t in st["tasks"].values() if t["status"] == "active" and t.get("branch")}
+    repos = [(root, "")] + [(root / sm, sm) for sm in submodule_paths(root) if (root / sm / ".git").exists()]
+    done = []
+    for repo, sm in repos:
+        has_origin = "origin" in run(["git", "remote"], repo).stdout.split()
+        if has_origin:
+            run(["git", "fetch", "-q", "--prune", "origin"], repo)
+        main_ref = "origin/main" if has_origin and run(["git", "rev-parse", "-q", "--verify", "origin/main"], repo).stdout.strip() else "main"
+        where = f"{sm}: " if sm else ""
+        remote = [l.split("refs/remotes/origin/", 1)[1] for l in
+                  run(["git", "for-each-ref", "--format=%(refname)", "refs/remotes/origin/agent/"], repo).stdout.split()]
+        local = run(["git", "for-each-ref", "--format=%(refname:short)", "refs/heads/agent/"], repo).stdout.split()
+        for b in remote:
+            if b in active or (only and b != only) or not is_ancestor(f"origin/{b}", main_ref, repo):
+                continue
+            if apply and run(["git", "push", "-q", "origin", "--delete", b], repo).returncode != 0:
+                continue
+            done.append(f"{where}origin/{b}")
+        if sm:
+            continue  # nos submódulos as branches locais só existem nos clones dos worktrees
+        for b in local:
+            if b in active or (only and b != only) or not is_ancestor(b, "main", repo):
+                continue
+            if checkout_of(b):
+                continue  # ainda em uso num worktree
+            if apply and run(["git", "branch", "-q", "-d", b], repo).returncode != 0:
+                continue
+            done.append(f"{where}{b} (local)")
+    return done
+
+
+def auto_gc():
+    """Limpeza segura e silenciosa: só worktrees limpos cujo trabalho já está
+    na main ou em outra branch de tarefa. Roda no start e no finish."""
+    try:
+        with locked_state(write=False) as st:
+            actions = [x for x in plan_gc(st, idle_min=0, safe_only=True)
+                       if x[0] in ("remove", "prune", "mark")]
+        if actions:
+            print("limpeza automática:")
+            apply_gc(actions)
+    except (Exception, SystemExit) as e:  # die() inclusive; limpeza nunca deve impedir o comando principal
+        print(f"  aviso: limpeza automática falhou: {e}", file=sys.stderr)
+
+
+def cmd_gc(a):
+    """Acha worktrees travados (finish com script antigo, agentes que pararam,
+    pastas fora do agents) e limpa o que for seguro. Sem --apply só mostra."""
+    os.chdir(main_root())
+    root = main_root()
+    with locked_state(write=False) as st:
+        actions = plan_gc(st, a.idle)
+        rows = []
+        for path, branch, head in git_worktrees(root):
+            if path.exists():
+                rows.append((last_activity(path), path, branch or head[:7]))
+    rows.sort(reverse=True)
+    print("atividade dos worktrees (mais recente primeiro):")
+    for ts, path, ref in rows:
+        idle = int((time.time() - ts) / 60)
+        print(f"  {'●' if idle < a.idle else '○'} {idle:4d} min  {path}  ({ref})")
+    print(f"  ● = mexido nos últimos {a.idle} min (agente trabalhando)\n")
+    branches = prune_branches(st, apply=False)
+    if branches:
+        print("branches já integradas na main (só poluem o GitHub):\n  " + "\n  ".join(branches) + "\n")
+    if not actions and not branches:
+        print("nada travado.")
+        return
+    labels = {"remove": "remover worktree", "prune": "limpar registro", "release": "liberar reservas",
+              "mark": "marcar integrada", "finish": "integrar (finish)", "stale": "parada",
+              "keep": "precisa de você"}
+    for kind, slug, path, why in actions:
+        print(f"[{labels[kind]}] {why}")
+    if not a.apply:
+        print("\nNada foi alterado. Rode com --apply para limpar"
+              + (" e --finish para integrar as concluídas" if any(x[0] == "finish" for x in actions) else "")
+              + ".")
+        return
+    print("\naplicando:")
+    apply_gc(actions)
+    with locked_state(write=False) as st:
+        for b in prune_branches(st, apply=True):
+            print(f"  ✓ branch apagada: {b}")
+    if a.finish:
+        for kind, slug, path, why in actions:
+            if kind != "finish":
+                continue
+            print(f"\n=== finish {slug} ===", flush=True)
+            r = subprocess.run([sys.executable, str(Path(__file__).resolve()), "finish", slug]
+                               + (["--no-test"] if a.no_test else []))
+            if r.returncode != 0:
+                print(f"  finish {slug} falhou (código {r.returncode}); a tarefa continua como estava.")
+        # Depois dos finish, o que estava contido nessas branches já está na main.
+        with locked_state(write=False) as st:
+            more = [x for x in plan_gc(st, a.idle, safe_only=True) if x[0] in ("remove", "mark", "prune")]
+        if more:
+            apply_gc(more)
+
+
+HOOK = """#!/usr/bin/env bash
+# Instalado por scripts/agents install-hook: bloqueia commits que tocam
+# arquivos reservados por outro agente.
+root="$(git rev-parse --show-toplevel)"
+[ -x "$root/scripts/agents" ] || exit 0
+exec "$root/scripts/agents" check --staged --auto-claim
+"""
+
+
+def cmd_install_hook(a):
+    hooks = common_dir() / "hooks"
+    hp = hooks / "pre-commit"
+    if hp.exists() and "scripts/agents" not in hp.read_text() and not a.force:
+        die(f"já existe {hp}; use --force para substituir")
+    hp.write_text(HOOK)
+    hp.chmod(0o755)
+    print(f"hook instalado em {hp} (vale para todos os worktrees).")
+
+
+def cmd_hook_pretool(a):
+    """Hook PreToolUse do Claude Code: roda antes de cada Edit/Write.
+
+    - Arquivo dentro do worktree de uma tarefa: se estiver reservado por outra
+      tarefa, bloqueia (exit 2); se estiver livre, reserva para esta tarefa.
+    - Arquivo no checkout principal reservado por alguma tarefa: bloqueia.
+    - Qualquer outra coisa: libera. Erros internos saem com 1 (não bloqueiam).
+    """
+    try:
+        data = json.load(sys.stdin)
+    except ValueError:
+        return
+    ti = data.get("tool_input") or {}
+    fp = ti.get("file_path") or ti.get("notebook_path")
+    if not fp:
+        return
+    if not os.path.isabs(fp):
+        fp = os.path.join(data.get("cwd") or os.getcwd(), fp)
+    fpath = Path(os.path.realpath(fp))
+
+    def inside(base):
+        try:
+            return fpath.relative_to(Path(base).resolve()).as_posix()
+        except ValueError:
+            return None
+
+    with locked_state() as st:
+        task, rel = None, None
+        for slug, t in st["tasks"].items():
+            if t["status"] == "active" and t["worktree"]:
+                r = inside(t["worktree"])
+                if r is not None and (rel is None or len(r) < len(rel)):
+                    task, rel = slug, r
+        if task is None:
+            rel = inside(main_root())
+            if rel is None:
+                return
+            claimed, info = owner_of(st, rel)
+            if info and st["tasks"][info["task"]]["worktree"] != str(main_root()):
+                print(f"agents: '{rel}' está reservado por {info['agent']} (tarefa {info['task']}, "
+                      f"worktree {st['tasks'][info['task']]['worktree']}). Não edite no checkout "
+                      "principal; peça ao usuário para coordenar.", file=sys.stderr)
+                sys.exit(2)
+            return
+        conflicts = do_claim(st, task, [rel or "."], None)
+        notices = take_notices(st, task)
+    show_notices(notices, sys.stderr)
+    if conflicts:
+        print("agents: edição bloqueada, o arquivo pertence a outra tarefa:\n" + "\n".join(conflicts)
+              + "\nNão edite este arquivo agora. Para continuar sozinho quando ele for liberado, rode\n"
+              f"em segundo plano (ele entra na fila e termina quando o arquivo for seu e a main\n"
+              f"com o trabalho do outro já estiver no seu worktree):\n"
+              f"  scripts/agents wait {rel}\n"
+              "Se a sua mudança nele é pequena, peça emprestado em vez de esperar a tarefa toda:\n"
+              f"  scripts/agents borrow {rel} -m \"o que vai mudar\"\n"
+              "Enquanto isso, trabalhe em outra parte ou aguarde o aviso.", file=sys.stderr)
+        sys.exit(2)
+    if notices:
+        # Só o exit 2 faz o aviso chegar à IA; ele já saiu da lista e não repete.
+        print("agents: a edição não foi feita, só para você ler o aviso acima. Depois de tratá-lo, "
+              "repita a edição.", file=sys.stderr)
+        sys.exit(2)
+
+
+def delegate_to_main_checkout():
+    """Cada worktree tem a cópia do script da época em que foi criado. Para que
+    todos usem sempre a versão atual, uma cópia de worktree repassa a chamada
+    para o scripts/agents do checkout principal."""
+    if os.environ.get("BARITONE_AGENTS_DELEGATED"):
+        return
+    try:
+        here = Path(__file__).resolve()
+        r = subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                           cwd=here.parent, text=True, capture_output=True, encoding="utf-8",
+                           errors="replace",
+                           env={k: v for k, v in os.environ.items() if k not in GIT_REPO_ENV})
+        target = (Path(r.stdout.strip()).parent / "scripts" / "agents").resolve()
+    except OSError:
+        return
+    if r.returncode == 0 and target.is_file() and target != here:
+        if os.name == "nt":
+            # No Windows os.execv junta os argumentos sem citar caminhos com espaço; um
+            # subprocesso herdando stdio tem o mesmo efeito e devolve o código de saída.
+            sys.exit(subprocess.run([sys.executable, str(target), *sys.argv[1:]],
+                                    env={**os.environ, "BARITONE_AGENTS_DELEGATED": "1"}).returncode)
+        os.environ["BARITONE_AGENTS_DELEGATED"] = "1"
+        os.execv(sys.executable, [sys.executable, str(target), *sys.argv[1:]])
+
+
+def main():
+    if os.name == "nt":
+        # O console/pipe do Windows usa cp1252 por padrão e quebra em '→'/'●'/acentos.
+        for stream in (sys.stdin, sys.stdout, sys.stderr):
+            try:
+                stream.reconfigure(encoding="utf-8")
+            except (AttributeError, ValueError, OSError):
+                pass
+    delegate_to_main_checkout()
+    p = argparse.ArgumentParser(prog="scripts/agents", description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("start", help="cria tarefa + worktree isolado")
+    s.add_argument("agent", help="quem vai trabalhar: claude, gemini, codex, cursor, copilot...")
+    s.add_argument("slug", help="nome curto da tarefa (vira branch e pasta)")
+    s.add_argument("-m", "--message", help="descrição da tarefa")
+    s.add_argument("--claim", nargs="*", default=[], help="arquivos/pastas a reservar já")
+    s.add_argument("--base", default="main",
+                   help="branch base (padrão: main). A branch ou o slug de outra tarefa vira dependência: "
+                        "o worktree nasce da main mais recente e recebe a branch dela por merge")
+    s.add_argument("--here", action="store_true", help="não criar worktree; usar a pasta atual")
+    s.add_argument("--no-submodules", action="store_true")
+    s.add_argument("--force", action="store_true", help="ignora aviso de tarefa parecida")
+    s.add_argument("--queue", action="store_true",
+                   help="pré-reserva: o que estiver ocupado entra na fila (o worktree é criado já)")
+    s.add_argument("--wait", action="store_true",
+                   help="pré-reserva e espera: só cria o worktree quando tudo for liberado")
+    s.add_argument("--timeout", type=float, default=0, help="com --wait: segundos (0 = sem limite)")
+    s.add_argument("--interval", type=float, default=5, help="com --wait: intervalo entre verificações")
+    s.set_defaults(fn=cmd_start)
+
+    s = sub.add_parser("claim", help="reserva arquivos ou pastas específicos")
+    s.add_argument("paths", nargs="+")
+    s.add_argument("--queue", action="store_true", help="entra na fila do que estiver ocupado")
+    s.add_argument("--task")
+    s.set_defaults(fn=cmd_claim)
+
+    s = sub.add_parser("release", help="libera reservas e sai da fila (tudo, se nenhum caminho); "
+                       "quem esperava o arquivo com wait ou start --wait deixa de esperar por ele")
+    s.add_argument("paths", nargs="*")
+    s.add_argument("--task")
+    s.set_defaults(fn=cmd_release)
+
+    s = sub.add_parser("borrow", help="pede emprestado, para uma mudança pequena, um arquivo reservado por outra tarefa")
+    s.add_argument("paths", nargs="+")
+    s.add_argument("-m", "--message", required=True, help="o que vai mudar (o dono lê isto)")
+    s.add_argument("--no-sync", action="store_true", help="não trazer a main para o worktree")
+    s.add_argument("--task")
+    s.set_defaults(fn=cmd_borrow)
+
+    s = sub.add_parser("lend", help="empresta um arquivo seu; ele volta quando a outra tarefa terminar")
+    s.add_argument("paths", nargs="+")
+    s.add_argument("--to", help="tarefa que vai receber (padrão: a primeira que pediu)")
+    s.add_argument("--task")
+    s.set_defaults(fn=cmd_lend)
+
+    s = sub.add_parser("recall", help="pega de volta um arquivo emprestado que a outra tarefa ainda não alterou")
+    s.add_argument("paths", nargs="+")
+    s.add_argument("--task")
+    s.set_defaults(fn=cmd_recall)
+
+    s = sub.add_parser("conflicts", help="prevê conflitos com a main e com outras tarefas (não altera nada)")
+    s.add_argument("--task")
+    s.set_defaults(fn=cmd_conflicts)
+
+    s = sub.add_parser("wait", help="entra na fila e espera a reserva ser sua (use em segundo plano)")
+    s.add_argument("paths", nargs="+")
+    s.add_argument("--task")
+    s.add_argument("--timeout", type=float, default=0, help="segundos (0 = sem limite)")
+    s.add_argument("--interval", type=float, default=5, help="intervalo entre verificações")
+    s.add_argument("--no-sync", action="store_true", help="não trazer a main para o worktree ao liberar")
+    s.set_defaults(fn=cmd_wait)
+
+    s = sub.add_parser("who", help="mostra quem reservou um caminho")
+    s.add_argument("paths", nargs="+")
+    s.set_defaults(fn=cmd_who)
+
+    s = sub.add_parser("check", help="confere alterações contra as reservas")
+    s.add_argument("--staged", action="store_true", help="só o que está no index")
+    s.add_argument("--auto-claim", action="store_true", help="reserva arquivos alterados que estão livres")
+    s.add_argument("--task")
+    s.set_defaults(fn=cmd_check)
+
+    s = sub.add_parser("status", help="quadro de tarefas, reservas e conflitos")
+    s.add_argument("--all", action="store_true", help="inclui tarefas concluídas")
+    s.set_defaults(fn=cmd_status)
+
+    s = sub.add_parser("finish", help="testa, faz merge na main, publica e libera reservas")
+    s.add_argument("slug")
+    s.add_argument("--remove", action="store_true", help="remove o worktree mesmo sem merge (--no-merge)")
+    s.add_argument("--keep", action="store_true", help="mantém o worktree depois do merge")
+    s.add_argument("--no-merge", action="store_true", help="só libera, sem merge na base")
+    s.add_argument("--no-test", action="store_true", help="pula os testes antes do merge")
+    s.add_argument("--no-push", action="store_true", help="merge só local, sem push para o GitHub")
+    s.add_argument("--test-cmd", help="comando de teste (padrão: $BARITONE_AGENTS_TEST ou os testes do projeto: "
+                   "npm run build, se houver package.json, + cargo test do src-tauri ou da raiz)")
+    s.add_argument("--force", action="store_true")
+    s.set_defaults(fn=cmd_finish)
+
+    s = sub.add_parser("gc", help="acha worktrees travados e limpa o que for seguro (sem --apply só mostra)")
+    s.add_argument("--apply", action="store_true", help="remove/limpa de fato")
+    s.add_argument("--finish", action="store_true", help="com --apply: integra tarefas concluídas que nunca entraram na main")
+    s.add_argument("--no-test", action="store_true", help="com --finish: pula os testes")
+    s.add_argument("--idle", type=int, default=30, help="minutos sem mexer para considerar parado (padrão: 30)")
+    s.set_defaults(fn=cmd_gc)
+
+    s = sub.add_parser("install-hook", help="instala pre-commit que bloqueia conflitos")
+    s.add_argument("--force", action="store_true")
+    s.set_defaults(fn=cmd_install_hook)
+
+    s = sub.add_parser("hook-pretool", help="(interno) hook PreToolUse do Claude Code; lê JSON do stdin")
+    s.set_defaults(fn=cmd_hook_pretool)
+
+    a = p.parse_args()
+    a.fn(a)
+
+
+if __name__ == "__main__":
+    main()

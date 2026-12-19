@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Edit|Write|MultiEdit|NotebookEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "f=\"$CLAUDE_PROJECT_DIR/scripts/agents\"; [ -x \"$f\" ] || exit 0; exec \"$f\" hook-pretool",
+            "timeout": 15
+          }
+        ]
+      }
+    ]
+  }
+}
