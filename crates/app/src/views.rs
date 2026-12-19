@@ -422,7 +422,7 @@ fn viewer_canvas(app: &mut App, ui: &mut Ui) {
     }
 
     // Click on the terrain picks the target block; clicking the sky clears it.
-    if response.clicked() {
+    if response.clicked_by(egui::PointerButton::Primary) {
         let popped = app
             .popup_rect
             .map(|r| {
@@ -487,6 +487,13 @@ fn ndc_to_screen(rect: Rect, ndc: glam::Vec2) -> Pos2 {
     Pos2::new(
         rect.left() + (ndc.x * 0.5 + 0.5) * rect.width(),
         rect.top() + (-ndc.y * 0.5 + 0.5) * rect.height(),
+    )
+}
+
+fn pointer_ndc(rect: Rect, pos: Pos2) -> glam::Vec2 {
+    glam::Vec2::new(
+        ((pos.x - rect.left()) / rect.width()) * 2.0 - 1.0,
+        -((pos.y - rect.top()) / rect.height()) * 2.0 + 1.0,
     )
 }
 
@@ -1178,6 +1185,16 @@ fn view_editor(app: &mut App, ui: &mut Ui) {
 }
 
 fn editor_toolbar(app: &mut App, ui: &mut Ui) {
+    let current = app.viewer.as_ref().and_then(|v| v.edit_mode());
+    let edit_count = app
+        .viewer
+        .as_ref()
+        .map(|v| v.edit_stats().0)
+        .unwrap_or(0);
+    let mut next_mode: Option<Option<EditMode>> = None;
+    let mut apply_clicked = false;
+    let mut clear_edits = false;
+    let mut clear_selection = false;
     ui.add_space(6.0);
     ui.horizontal(|ui| {
         ui.add_space(8.0);
@@ -1186,59 +1203,264 @@ fn editor_toolbar(app: &mut App, ui: &mut Ui) {
             (EditMode::Place, "Colocar"),
             (EditMode::Break, "Quebrar"),
         ] {
-            let active = app.editor_tool == Some(mode);
+            let active = current == Some(mode);
             if tool_button(ui, label, active).clicked() {
-                app.editor_tool = if active { None } else { Some(mode) };
-                if matches!(app.editor_tool, Some(EditMode::Place)) {
-                    app.editor_status =
-                        "Escolha um bloco na paleta pra colocar.".to_string();
-                }
+                next_mode = Some(if active { None } else { Some(mode) });
             }
         }
         ui.add_space(8.0);
-        let apply = ui.add_enabled(
-            false,
-            egui::Button::new(RichText::new("Aplicar").color(AMBER).strong())
-                .fill(AMBER_DIM)
-                .stroke(Stroke::new(1.0_f32, AMBER)),
-        );
-        let _ = apply;
+        let apply_button = egui::Button::new(
+            RichText::new("Aplicar").color(if edit_count > 0 { AMBER } else { TEXT3 }).strong(),
+        )
+        .fill(if edit_count > 0 { AMBER_DIM } else { BG_PANEL2 })
+        .stroke(Stroke::new(
+            1.0_f32,
+            if edit_count > 0 { AMBER } else { BORDER2 },
+        ))
+        .corner_radius(CornerRadius::same(6));
+        if ui
+            .add_enabled(edit_count > 0, apply_button)
+            .on_hover_text("Difunde as edições contra o mundo real e enfileira Mine/Build")
+            .clicked()
+        {
+            apply_clicked = true;
+        }
         if flat_button(ui, "Limpar edições").clicked() {
-            app.editor_status = "Nenhuma edição no editor nesta etapa (renderizador 3D na próxima).".to_string();
+            clear_edits = true;
         }
         if flat_button(ui, "Limpar seleção").clicked() {
-            app.editor_status = "Nenhuma seleção no editor nesta etapa.".to_string();
+            clear_selection = true;
         }
     });
     ui.add_space(4.0);
     rule(ui);
+
+    if let Some(mode) = next_mode {
+        if let Some(viewer) = app.viewer.as_mut() {
+            viewer.set_edit_mode(mode);
+        }
+        if mode == Some(EditMode::Place)
+            && app
+                .viewer
+                .as_ref()
+                .and_then(|v| v.place_block())
+                .is_none()
+        {
+            app.editor_status = "Escolha um bloco na paleta pra colocar.".to_string();
+        } else {
+            app.update_editor_status();
+        }
+    }
+    if clear_edits {
+        if let Some(viewer) = app.viewer.as_mut() {
+            viewer.clear_edits();
+        }
+        app.update_editor_status();
+    }
+    if clear_selection {
+        if let Some(viewer) = app.viewer.as_mut() {
+            viewer.clear_selection();
+        }
+        app.update_editor_status();
+    }
+    if apply_clicked {
+        app.apply_editor_edits();
+    }
 }
 
-fn editor_canvas(_app: &mut App, ui: &mut Ui) {
+fn editor_canvas(app: &mut App, ui: &mut Ui) {
     let size = ui.available_size();
-    let (rect, _response) = ui.allocate_exact_size(size, Sense::click_and_drag());
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 0.0, BG_BASE);
-    let centre = rect.center();
-    painter.text(
-        Pos2::new(centre.x, centre.y - 30.0),
-        Align2::CENTER_CENTER,
-        "Editor 3D em migração para Rust/wgpu",
-        FontId::new(15.0, FontFamily::Proportional),
-        TEXT,
-    );
-    let detail = "A paleta à direita já usa o atlas real do client jar local. Seleção de região, ghost âmbar, edição e diff contra o mundo entram com o renderizador wgpu na próxima etapa — nada é fabricado aqui.";
-    let galley = painter.layout(
-        detail.to_string(),
-        FontId::new(12.0, FontFamily::Proportional),
-        TEXT3,
-        (rect.width() - 80.0).min(460.0),
-    );
-    painter.galley(
-        Pos2::new(centre.x - galley.size().x / 2.0, centre.y - 8.0),
-        galley,
-        TEXT3,
-    );
+
+    let has_world = app.world.chunks_explored > 0;
+    if !app.status.connected && !has_world {
+        let centre = rect.center();
+        painter.text(
+            Pos2::new(centre.x, centre.y - 20.0),
+            Align2::CENTER_CENTER,
+            "Nada carregado ainda",
+            FontId::new(16.0, FontFamily::Proportional),
+            TEXT,
+        );
+        let detail = "O addon Java ainda não conectou e não há mundo em cache no disco. O editor usa o mundo real explorado para selecionar e comparar edições.";
+        let galley = painter.layout(
+            detail.to_string(),
+            FontId::new(12.0, FontFamily::Proportional),
+            TEXT3,
+            (rect.width() - 60.0).min(420.0),
+        );
+        painter.galley(
+            Pos2::new(centre.x - galley.size().x / 2.0, centre.y + 4.0),
+            galley,
+            TEXT3,
+        );
+        return;
+    }
+    if app.viewer.is_none() {
+        painter.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            "Renderizador 3D indisponível (wgpu não inicializado)",
+            FontId::new(15.0, FontFamily::Proportional),
+            TEXT,
+        );
+        return;
+    }
+
+    let tool = app.viewer.as_ref().and_then(|v| v.edit_mode());
+    let drag = response.drag_motion();
+    let scroll = if response.hovered() {
+        ui.input(|i| i.smooth_scroll_delta.y)
+    } else {
+        0.0
+    };
+    let (primary_down, middle_down, secondary_down) = ui.input(|i| {
+        (
+            i.pointer.button_down(egui::PointerButton::Primary),
+            i.pointer.button_down(egui::PointerButton::Middle),
+            i.pointer.button_down(egui::PointerButton::Secondary),
+        )
+    });
+    let keyboard_allowed = !ui.ctx().wants_keyboard_input();
+    let (axis_f, axis_r, axis_u, turbo, precise, focus_pressed, escape_pressed) =
+        if keyboard_allowed {
+            ui.input(|i| {
+                let f = (i.key_down(egui::Key::W) || i.key_down(egui::Key::ArrowUp)) as i32
+                    - (i.key_down(egui::Key::S) || i.key_down(egui::Key::ArrowDown)) as i32;
+                let r = (i.key_down(egui::Key::D) || i.key_down(egui::Key::ArrowRight)) as i32
+                    - (i.key_down(egui::Key::A) || i.key_down(egui::Key::ArrowLeft)) as i32;
+                let u = (i.key_down(egui::Key::E) || i.key_down(egui::Key::Space)) as i32
+                    - i.key_down(egui::Key::Q) as i32;
+                (
+                    f as f32,
+                    r as f32,
+                    u as f32,
+                    i.modifiers.shift,
+                    i.modifiers.alt,
+                    i.key_pressed(egui::Key::F),
+                    i.key_pressed(egui::Key::Escape),
+                )
+            })
+        } else {
+            (0.0, 0.0, 0.0, false, false, false, false)
+        };
+    let pointer_pos = response
+        .interact_pointer_pos()
+        .or_else(|| response.hover_pos());
+    let latest_pointer = ui.input(|i| i.pointer.latest_pos());
+    let mut status_dirty = false;
+    let mut notice: Option<String> = None;
+
+    {
+        let viewer = app.viewer.as_mut().unwrap();
+        if drag != egui::Vec2::ZERO {
+            if middle_down {
+                viewer.pan(drag.x, drag.y);
+            } else if secondary_down {
+                if tool.is_some() {
+                    viewer.orbit(drag.x, drag.y);
+                } else {
+                    viewer.pan(drag.x, drag.y);
+                }
+            } else if primary_down && tool.is_none() {
+                viewer.orbit(drag.x, drag.y);
+            }
+        }
+        if scroll != 0.0 {
+            viewer.zoom(scroll);
+        }
+        viewer.move_camera(app.frame_dt, axis_f, axis_r, axis_u, turbo, precise);
+        if focus_pressed {
+            viewer.focus_bot();
+        }
+        if escape_pressed {
+            viewer.set_target_block(None);
+            viewer.clear_selection();
+            viewer.hover_at(None);
+            status_dirty = true;
+        }
+
+        if tool == Some(EditMode::Select) {
+            if response.drag_started_by(egui::PointerButton::Primary) {
+                if let Some(pos) = pointer_pos {
+                    if viewer.selection_drag_start(pointer_ndc(rect, pos)) {
+                        status_dirty = true;
+                    }
+                }
+            }
+            if response.dragged_by(egui::PointerButton::Primary) {
+                if let Some(pos) = latest_pointer {
+                    if viewer.selection_drag_update(pointer_ndc(rect, pos)) {
+                        status_dirty = true;
+                    }
+                }
+            }
+            if response.drag_stopped() {
+                viewer.selection_drag_end();
+                status_dirty = true;
+            }
+        }
+
+        let hover_ndc = if tool.is_some() {
+            response.hover_pos().map(|pos| pointer_ndc(rect, pos))
+        } else {
+            None
+        };
+        viewer.hover_at(hover_ndc);
+
+        if response.clicked_by(egui::PointerButton::Primary) {
+            if let (Some(pos), Some(_)) = (pointer_pos, tool) {
+                match viewer.editor_click(pointer_ndc(rect, pos)) {
+                    crate::renderer::EditorClickResult::Changed => status_dirty = true,
+                    crate::renderer::EditorClickResult::Notice(message) => {
+                        notice = Some(message)
+                    }
+                    crate::renderer::EditorClickResult::Ignored => {}
+                }
+            }
+        }
+    }
+    if let Some(message) = notice {
+        app.editor_status = message;
+    } else if status_dirty {
+        app.update_editor_status();
+    }
+
+    let pixels_per_point = ui.ctx().pixels_per_point();
+    let pixel_ratio_cap = app
+        .viewer
+        .as_ref()
+        .map(|v| v.max_pixel_ratio())
+        .unwrap_or(1.0);
+    let scale = pixels_per_point.min(pixel_ratio_cap).max(0.5);
+    let pixel_w = (rect.width() * scale).round().max(1.0) as u32;
+    let pixel_h = (rect.height() * scale).round().max(1.0) as u32;
+    let unfocused = !ui.input(|i| i.focused);
+    let mesh_budget = app
+        .viewer
+        .as_ref()
+        .map(|v| {
+            if unfocused && v.unfocused_fps() > 0 {
+                2.0
+            } else {
+                v.mesh_budget_ms()
+            }
+        })
+        .unwrap_or(8.0);
+    let texture = app
+        .viewer
+        .as_mut()
+        .and_then(|v| v.frame(pixel_w, pixel_h, mesh_budget));
+    if let Some(texture_id) = texture {
+        painter.image(
+            texture_id,
+            rect,
+            Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    }
 }
 
 fn palette_panel(app: &mut App, ui: &mut Ui) {
@@ -1365,6 +1587,7 @@ fn palette_panel(app: &mut App, ui: &mut Ui) {
         app.palette_icons.entry(block.clone()).or_insert(None);
     }
     let count = blocks.len();
+    let mut clicked_block: Option<String> = None;
     ui.add_space(4.0);
     ScrollArea::vertical()
         .id_salt("palette_scroll")
@@ -1373,12 +1596,29 @@ fn palette_panel(app: &mut App, ui: &mut Ui) {
             ui.horizontal_wrapped(|ui| {
                 ui.add_space(4.0);
                 for block in &shown {
-                    let selected = false;
+                    let selected = app
+                        .viewer
+                        .as_ref()
+                        .and_then(|viewer| viewer.place_block())
+                        .map(|current| current == block.as_str())
+                        .unwrap_or(false);
                     let (rect, response) =
                         ui.allocate_exact_size(Vec2::new(94.0, 70.0), Sense::click());
                     let icon_pos = Pos2::new(rect.center().x, rect.top() + 24.0);
-                    let border = if response.hovered() { BORDER2 } else { BORDER };
-                    let fill = if response.hovered() { BG_PANEL2 } else { BG_PANEL };
+                    let border = if selected {
+                        AMBER
+                    } else if response.hovered() {
+                        BORDER2
+                    } else {
+                        BORDER
+                    };
+                    let fill = if selected {
+                        AMBER_DIM
+                    } else if response.hovered() {
+                        BG_PANEL2
+                    } else {
+                        BG_PANEL
+                    };
                     ui.painter().rect(
                         rect,
                         CornerRadius::same(6),
@@ -1402,13 +1642,9 @@ fn palette_panel(app: &mut App, ui: &mut Ui) {
                         FontId::new(9.0, FontFamily::Proportional),
                         if selected { AMBER } else { TEXT2 },
                     );
-                    ui.painter().text(
-                        Pos2::new(rect.right() - 4.0, rect.top() + 8.0),
-                        Align2::RIGHT_CENTER,
-                        "",
-                        FontId::new(8.0, FontFamily::Proportional),
-                        TEXT3,
-                    );
+                    if response.clicked() {
+                        clicked_block = Some(block.clone());
+                    }
                 }
             });
             if count > shown.len() {
@@ -1419,6 +1655,13 @@ fn palette_panel(app: &mut App, ui: &mut Ui) {
             }
             ui.add_space(8.0);
         });
+    if let Some(block) = clicked_block {
+        if let Some(viewer) = app.viewer.as_mut() {
+            viewer.set_place_block(Some(block));
+            viewer.set_edit_mode(Some(EditMode::Place));
+        }
+        app.update_editor_status();
+    }
 }
 
 /* ---------- Armazém ---------- */

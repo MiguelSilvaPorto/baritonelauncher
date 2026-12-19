@@ -11,16 +11,17 @@ pathfinding mod) bot from outside the game: its own world viewer, an instruction
 WorldEdit-style schematic editor, and a chest/storage index. Full product spec in
 [`docs/SPEC.md`](docs/SPEC.md).
 
-> Status: **pure-Rust app shell + backend + wgpu 3D terrain viewer working (stage 2)**. Identifier:
-> `dev.baritone.orchestrator`. `crates/core` holds the real domain logic (world cache/log, addon
-> socket, queue, schematic diff, settings, Minecraft asset extraction) with no Tauri dependency;
-> `crates/app` is the native egui/eframe + wgpu UI (real HUD, Fila, Armazém, Config, Jogar,
-> palette/atlas, and the wgpu terrain viewer: chunks, textures, block models, fluids, sky/day-night,
-> fog, camera, target picking + queue popup, instruction markers). Still to port in stage 3: clouds,
-> player/mob models and the editor (ghosts/regions/tools) — the old TypeScript/Three.js frontend and
-> Tauri shell (`src/`, `src-tauri/`, `index.html`, `package.json`) remain only as reference for that
-> port and are deleted once parity is reached. Chest data and `minecraft-data` ingestion do not
-> exist yet. See "Known gaps" in `README.md` before claiming something works.
+> Status: **pure-Rust app shell + backend + wgpu 3D viewer + schematic editor working (stage 3)**.
+> Identifier: `dev.baritone.orchestrator`. `crates/core` holds the real domain logic (world
+> cache/log, addon socket, queue, schematic diff, settings, Minecraft asset extraction) with no
+> Tauri dependency; `crates/app` is the native egui/eframe + wgpu UI (real HUD, Fila, Armazém, Config,
+> Jogar, palette/atlas, wgpu terrain viewer: chunks, textures, block models, fluids, sky/day-night,
+> fog, camera, target picking + queue popup, instruction markers, and the wgpu schematic editor:
+> select/place/break tools, region selection, amber ghosts, hover cursor, apply→queue). Remaining
+> port before deleting the legacy TS/Tauri tree: clouds, player/mob models (player ring/label and
+> mob panel/labels are still placeholders) and the final cleanup/docs. Chest data and
+> `minecraft-data` ingestion do not exist yet. See "Known gaps" in `README.md` before claiming
+> something works.
 
 ## 2. Where you are
 
@@ -151,12 +152,14 @@ cd src-tauri && cargo test   # legacy backend copy, untouched during the migrati
   Config controls are disabled until settings load; edits schedule a 300ms debounce, `settings_set`
   returns the effective clamped value and wins; state/pose interval changes reschedule timers.
   Atlas/block-model loading happens on background threads when `mc_version` is known; palette block
-  names/icons come from the real atlas. `renderer.rs` renders the viewer scene offscreen via wgpu
-  (terrain cubes + fluids + baked block models, smooth lighting, biome tints, mipmapped atlas, sky
-  gradient/day-night/fog, orbit/fly camera, overlay wire boxes/target marker/bot ring) and displays
-  the texture through egui; `mesher.rs` ports the legacy chunk meshing + DDA picking; chunks stream
-  from `AppCore` through a worker thread and are swept/dropped outside the fog-radius window. Editor
-  canvas, clouds and player/mob models are the stage 3 port.
+  names/icons come from the real atlas. `renderer.rs` renders the viewer/editor scene offscreen via
+  wgpu (terrain cubes + fluids + baked block models, smooth lighting, biome tints, mipmapped atlas,
+  sky gradient/day-night/fog, orbit/fly camera, overlay wire boxes/target marker/bot ring, editor
+  ghosts/hover/selection boxes) and displays the texture through egui; `mesher.rs` ports the legacy
+  chunk meshing + DDA picking; chunks stream from `AppCore` through a worker thread and are
+  swept/dropped outside the fog-radius window. The editor state (tools/selection/edits/apply) lives
+  in `Viewer` and the Editor view drives it (same renderer/camera as the viewer). Clouds and
+  player/mob models are the next port.
 - **Legacy reference (deleted after parity):** the old TypeScript/Three.js frontend lived in `src/`
   and the Tauri wrapper in `src-tauri/`; they are not built by Cargo workspace and must not receive
   new features. Their server-side algorithms (viewer3d.ts, player_model.ts, entity_models.ts,
@@ -395,11 +398,11 @@ cd src-tauri && cargo test   # legacy backend copy, untouched during the migrati
 
 ## 7. Known gaps (be honest about these, don't paper over them)
 
-- **Stage 2 pure-Rust app: clouds, player/mob models and editor still to port.** The wgpu terrain
-  viewer works with real chunks/atlas/block models/sky/day-night/fog/camera/target picking; the
-  editor canvas still shows a migration notice (palette/atlas real) and mobs/player are only the
-  HUD label/panel + bot ring/label until stage 3 swaps in the real models/clouds and ghost/region
-  editing. Legacy TS files and `src-tauri` remain in the tree only as porting reference until then.
+- **Stage 3 pure-Rust app: clouds and player/mob models still to port.** The wgpu viewer and
+  schematic editor work with real chunks/atlas/block models/sky/day-night/fog/camera/picking/
+  selection/ghosts/apply→queue; clouds, the player skin/model and mob models are still the bot
+  ring/label and mob panel/labels (labels only), and legacy TS files/`src-tauri` remain in the tree
+  only as porting reference until the models port + final cleanup.
 
 - **No chest/inventory data.** `StorageIndex` stays empty — `chunk_voxels` carries terrain, but no
   block entities, and there's no `ContainerScreen` simulation to read chests (see `docs/SPEC.md`,

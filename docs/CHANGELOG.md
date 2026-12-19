@@ -12,6 +12,21 @@ Notable user-facing changes to **Baritone Orchestrator** are documented here. Th
 
 ### Added
 
+- **Editor de schematic no renderizador wgpu (etapa 3)**: o canvas do editor agora usa o mesmo
+  renderizador 3D nativo do viewer (sem WebGL/segundo contexto) com as três ferramentas reais —
+  **Selecionar** (dois cliques ou arrasto marcam a região canto A→B, com caixa âmbar sempre visível
+  e status mostrando tamanho/coordenadas), **Colocar** e **Quebrar** (clique edita o bloco/face; com
+  região marcada aplica na região inteira, teto de 50 000 blocos; água/lava não são quebradas;
+  chunk desconhecido não é pintado). A camada de edição vive separada do `WorldCache` (nunca muta o
+  mundo real) e aparece como **ghosts âmbar translúcidos** (preenchimento + arame, mais forte para
+  colocar, mais fraco para quebrar); o cursor tem caixa de hover teal presa ao bloco/face sob o
+  mouse. A paleta à direita (busca, categorias, ícones reais do atlas) seleciona o bloco e arma a
+  ferramenta Colocar; **Aplicar** chama `schematic_apply` de verdade (diff contra o mundo real vira
+  instruções Mine/Build na fila, com o status contando blocos enfileirados e limpando edição/seleção
+  do editor), e **Limpar edições/Limpar seleção** funcionam. Com ferramenta ativa o botão esquerdo é
+  do editor (direito orbita, meio move); sem ferramenta o esquerdo orbita como no viewer; Esc limpa
+  alvo/seleção; o status do editor reflete edições/cantos/região/bloco ativos a cada mudança.
+
 - **Viewer 3D nativo em `wgpu` (etapa 2)**: o canvas 3D do viewer agora é renderizado em Rust puro
   pelo `crates/app/src/renderer.rs` + `mesher.rs` + `block_models.rs` direto pelo device wgpu do
   eframe (sem WebGL/Three.js): os chunks reais do `WorldCache` (paleta + índices + luz + tints de

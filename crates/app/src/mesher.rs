@@ -243,7 +243,7 @@ impl<'a> WorldView<'a> {
 
     /// `None` = chunk unknown (not loaded yet); section absent in a known
     /// chunk = air, like the game.
-    pub fn entry_at(&self, x: i32, y: i32, z: i32) -> Option<&'a PaletteEntry> {
+    pub fn entry_at(&self, x: i32, y: i32, z: i32) -> Option<&PaletteEntry> {
         let chunk = self.chunk(x, z)?;
         let lx = (x & 15) as usize;
         let lz = (z & 15) as usize;
@@ -984,6 +984,20 @@ pub struct PickedBlock {
     pub pos: BlockPos,
     #[allow(dead_code)]
     pub normal: [i32; 3],
+}
+
+/// Entry lookup over the viewer's decoded chunk map (`None` = chunk unknown).
+pub fn entry_at_chunks(
+    chunks: &HashMap<ChunkPos, ChunkData>,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> Option<&PaletteEntry> {
+    let chunk = chunks.get(&ChunkPos {
+        x: x >> 4,
+        z: z >> 4,
+    })?;
+    Some(chunk.entry_local((x & 15) as usize, y, (z & 15) as usize))
 }
 
 /// Voxel DDA (Amanatides & Woo) over the decoded chunks; unknown columns are

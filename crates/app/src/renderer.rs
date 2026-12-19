@@ -3,6 +3,7 @@
 //! instruction target markers, click-to-target picking and orbit/fly camera.
 //! Stage 2 of the pure-Rust port (player/mob models and editor tools follow).
 
+use crate::app::EditMode;
 use crate::block_models::{self, DecodedBlockModels};
 use crate::mesher::{
     self, BuiltChunk, ChunkData, MeshVertex, WorldView, BUCKET_LAVA_FLOW, BUCKET_LAVA_STILL,
@@ -10,13 +11,16 @@ use crate::mesher::{
 };
 use crate::palette::LoadedAtlas;
 use baritone_orchestrator_core::addon_socket::BotPose;
+use baritone_orchestrator_core::schematic::BlockEdit;
 use baritone_orchestrator_core::texture_atlas::UvRect;
-use baritone_orchestrator_core::world_cache::{BlockPos, ChunkPos, DecodedVoxels};
+use baritone_orchestrator_core::world_cache::{
+    BlockPos, ChunkPos, DecodedVoxels, PaletteEntry, VOXEL_FLAG_FLUID, VOXEL_FLAG_RENDER,
+};
 use bytemuck::{Pod, Zeroable};
 use eframe::egui;
 use egui_wgpu::RenderState;
 use glam::{Mat4, Vec2, Vec3, Vec4};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 use wgpu::util::DeviceExt;
@@ -93,6 +97,7 @@ pub struct Viewer {
     water_pipeline: wgpu::RenderPipeline,
     overlay_line_pipeline: wgpu::RenderPipeline,
     overlay_tri_pipeline: wgpu::RenderPipeline,
+    overlay_line_always_pipeline: wgpu::RenderPipeline,
 
     offscreen: Option<Offscreen>,
     white_texture: TextureGpu,
@@ -141,6 +146,29 @@ pub struct Viewer {
     overlay_triangles: Vec<OverlayVertex>,
     overlay_line_buf: Option<OverlayBuffer>,
     overlay_tri_buf: Option<OverlayBuffer>,
+    overlay_always_lines: Vec<OverlayVertex>,
+    overlay_always_line_buf: Option<OverlayBuffer>,
+
+    // Schematic editor state.
+    edit_mode: Option<EditMode>,
+    place_block: Option<String>,
+    edits: BTreeMap<(i32, i32, i32), Option<String>>,
+    selection_a: Option<BlockPos>,
+    selection_b: Option<BlockPos>,
+    selection_drag: Option<BlockPos>,
+    hovered: Option<mesher::PickedBlock>,
+    ghost_lines: Vec<OverlayVertex>,
+    ghost_triangles: Vec<OverlayVertex>,
+    ghost_line_buf: Option<OverlayBuffer>,
+    ghost_tri_buf: Option<OverlayBuffer>,
+    ghosts_dirty: bool,
+}
+
+/// Result of an editor click so the UI can show notices/update status.
+pub enum EditorClickResult {
+    Changed,
+    Ignored,
+    Notice(String),
 }
 
 struct Offscreen {
@@ -531,7 +559,7 @@ impl Viewer {
         });
 
         let make_overlay_pipeline =
-            |label: &str, topology: wgpu::PrimitiveTopology| -> wgpu::RenderPipeline {
+            |label: &str, topology: wgpu::PrimitiveTopology, compare: wgpu::CompareFunction| -> wgpu::RenderPipeline {
                 device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                     label: Some(label),
                     layout: Some(&overlay_pipeline_layout),
@@ -556,17 +584,26 @@ impl Viewer {
                         cull_mode: None,
                         ..Default::default()
                     },
-                    depth_stencil: Some(depth_state(false, wgpu::CompareFunction::LessEqual)),
+                    depth_stencil: Some(depth_state(false, compare)),
                     multisample: wgpu::MultisampleState::default(),
                     multiview: None,
                     cache: None,
                 })
             };
-        let overlay_line_pipeline =
-            make_overlay_pipeline("overlay_line_pipeline", wgpu::PrimitiveTopology::LineList);
+        let overlay_line_pipeline = make_overlay_pipeline(
+            "overlay_line_pipeline",
+            wgpu::PrimitiveTopology::LineList,
+            wgpu::CompareFunction::LessEqual,
+        );
         let overlay_tri_pipeline = make_overlay_pipeline(
             "overlay_tri_pipeline",
             wgpu::PrimitiveTopology::TriangleList,
+            wgpu::CompareFunction::LessEqual,
+        );
+        let overlay_line_always_pipeline = make_overlay_pipeline(
+            "overlay_line_always_pipeline",
+            wgpu::PrimitiveTopology::LineList,
+            wgpu::CompareFunction::Always,
         );
 
         let camera_buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -633,6 +670,7 @@ impl Viewer {
             water_pipeline,
             overlay_line_pipeline,
             overlay_tri_pipeline,
+            overlay_line_always_pipeline,
             offscreen: None,
             white_texture,
             atlas_gpu: None,
@@ -673,6 +711,20 @@ impl Viewer {
             overlay_triangles: Vec::new(),
             overlay_line_buf: None,
             overlay_tri_buf: None,
+            overlay_always_lines: Vec::new(),
+            overlay_always_line_buf: None,
+            edit_mode: None,
+            place_block: None,
+            edits: BTreeMap::new(),
+            selection_a: None,
+            selection_b: None,
+            selection_drag: None,
+            hovered: None,
+            ghost_lines: Vec::new(),
+            ghost_triangles: Vec::new(),
+            ghost_line_buf: None,
+            ghost_tri_buf: None,
+            ghosts_dirty: false,
         }
     }
 
@@ -828,6 +880,247 @@ impl Viewer {
         self.target_block
     }
 
+    /* ---------- schematic editor ---------- */
+
+    pub fn edit_mode(&self) -> Option<EditMode> {
+        self.edit_mode
+    }
+
+    pub fn set_edit_mode(&mut self, mode: Option<EditMode>) {
+        self.edit_mode = mode;
+        if mode.is_none() {
+            self.hovered = None;
+            self.selection_drag = None;
+        }
+    }
+
+    pub fn set_place_block(&mut self, block: Option<String>) {
+        self.place_block = block;
+    }
+
+    pub fn place_block(&self) -> Option<&str> {
+        self.place_block.as_deref()
+    }
+
+    pub fn edit_stats(&self) -> (usize, usize, usize) {
+        let mut breaks = 0usize;
+        for block in self.edits.values() {
+            if block.is_none() {
+                breaks += 1;
+            }
+        }
+        let total = self.edits.len();
+        (total, breaks, total - breaks)
+    }
+
+    pub fn edits(&self) -> Vec<BlockEdit> {
+        self.edits
+            .iter()
+            .map(|(&(x, y, z), block)| BlockEdit {
+                x,
+                y,
+                z,
+                block: block.clone(),
+            })
+            .collect()
+    }
+
+    pub fn clear_edits(&mut self) {
+        if self.edits.is_empty() {
+            return;
+        }
+        self.edits.clear();
+        self.ghosts_dirty = true;
+    }
+
+    pub fn clear_selection(&mut self) {
+        if self.selection_a.is_none() && self.selection_b.is_none() {
+            return;
+        }
+        self.selection_a = None;
+        self.selection_b = None;
+        self.selection_drag = None;
+    }
+
+    fn normalized_region(a: BlockPos, b: BlockPos) -> (BlockPos, BlockPos) {
+        (
+            BlockPos {
+                x: a.x.min(b.x),
+                y: a.y.min(b.y),
+                z: a.z.min(b.z),
+            },
+            BlockPos {
+                x: a.x.max(b.x),
+                y: a.y.max(b.y),
+                z: a.z.max(b.z),
+            },
+        )
+    }
+
+    pub fn selection(&self) -> Option<(BlockPos, BlockPos)> {
+        let a = self.selection_a?;
+        let b = self.selection_b?;
+        Some(Self::normalized_region(a, b))
+    }
+
+    pub fn pending_corner(&self) -> Option<BlockPos> {
+        match (self.selection_a, self.selection_b) {
+            (Some(a), None) => Some(a),
+            _ => None,
+        }
+    }
+
+    pub fn hover_at(&mut self, ndc: Option<Vec2>) {
+        if self.edit_mode.is_none() {
+            self.hovered = None;
+            return;
+        }
+        self.hovered = ndc.and_then(|ndc| self.pick_block_ndc(ndc));
+    }
+
+    pub fn selection_drag_start(&mut self, ndc: Vec2) -> bool {
+        if self.edit_mode != Some(EditMode::Select) {
+            self.selection_drag = None;
+            return false;
+        }
+        let anchor = self
+            .pending_corner()
+            .or_else(|| self.pick_block_ndc(ndc).map(|hit| hit.pos));
+        self.selection_drag = anchor;
+        if let Some(anchor) = anchor {
+            self.selection_a = Some(anchor);
+            self.selection_b = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn selection_drag_update(&mut self, ndc: Vec2) -> bool {
+        let Some(anchor) = self.selection_drag else {
+            return false;
+        };
+        let Some(hit) = self.pick_block_ndc(ndc) else {
+            return false;
+        };
+        self.selection_a = Some(anchor);
+        self.selection_b = Some(hit.pos);
+        true
+    }
+
+    pub fn selection_drag_end(&mut self) {
+        self.selection_drag = None;
+    }
+
+    fn editor_entry(&self, x: i32, y: i32, z: i32) -> Option<&PaletteEntry> {
+        mesher::entry_at_chunks(&self.chunks, x, y, z)
+    }
+
+    fn set_edit(&mut self, x: i32, y: i32, z: i32, block: Option<String>) -> bool {
+        if self.editor_entry(x, y, z).is_none() {
+            return false;
+        }
+        self.edits.insert((x, y, z), block);
+        self.ghosts_dirty = true;
+        true
+    }
+
+    fn apply_to_region(
+        &mut self,
+        min: BlockPos,
+        max: BlockPos,
+        block: Option<String>,
+    ) -> Result<(), String> {
+        let volume = (max.x - min.x + 1) as i64
+            * (max.y - min.y + 1) as i64
+            * (max.z - min.z + 1) as i64;
+        if volume > 50_000 {
+            return Err(format!(
+                "Seleção grande demais ({volume} blocos; o teto é 50000)."
+            ));
+        }
+        for y in min.y..=max.y {
+            for z in min.z..=max.z {
+                for x in min.x..=max.x {
+                    if block.is_none() {
+                        let Some(entry) = self.editor_entry(x, y, z) else {
+                            continue;
+                        };
+                        if (entry.flags & VOXEL_FLAG_RENDER) == 0
+                            || (entry.flags & VOXEL_FLAG_FLUID) != 0
+                        {
+                            continue;
+                        }
+                    }
+                    self.set_edit(x, y, z, block.clone());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn editor_click(&mut self, ndc: Vec2) -> EditorClickResult {
+        let Some(mode) = self.edit_mode else {
+            return EditorClickResult::Ignored;
+        };
+        let Some(hit) = self.pick_block_ndc(ndc) else {
+            return EditorClickResult::Ignored;
+        };
+        if mode == EditMode::Select {
+            if self.selection_a.is_none() || self.selection_b.is_some() {
+                self.selection_a = Some(hit.pos);
+                self.selection_b = None;
+            } else {
+                self.selection_b = Some(hit.pos);
+            }
+            return EditorClickResult::Changed;
+        }
+
+        let breaking = mode == EditMode::Break;
+        let block = if breaking {
+            None
+        } else {
+            match self.place_block.clone() {
+                Some(block) => Some(block),
+                None => {
+                    return EditorClickResult::Notice(
+                        "Escolha um bloco na paleta antes de colocar.".to_string(),
+                    )
+                }
+            }
+        };
+
+        if let Some((min, max)) = self.selection() {
+            return match self.apply_to_region(min, max, block) {
+                Ok(()) => EditorClickResult::Changed,
+                Err(notice) => EditorClickResult::Notice(notice),
+            };
+        }
+
+        if breaking {
+            let Some(entry) = self.editor_entry(hit.pos.x, hit.pos.y, hit.pos.z) else {
+                return EditorClickResult::Ignored;
+            };
+            if (entry.flags & VOXEL_FLAG_FLUID) != 0 {
+                return EditorClickResult::Ignored;
+            }
+        }
+        let pos = if breaking {
+            hit.pos
+        } else {
+            BlockPos {
+                x: hit.pos.x + hit.normal[0],
+                y: hit.pos.y + hit.normal[1],
+                z: hit.pos.z + hit.normal[2],
+            }
+        };
+        if self.set_edit(pos.x, pos.y, pos.z, block) {
+            EditorClickResult::Changed
+        } else {
+            EditorClickResult::Ignored
+        }
+    }
+
     pub fn clear(&mut self) {
         self.chunks.clear();
         self.chunk_meshes.clear();
@@ -839,6 +1132,12 @@ impl Viewer {
         self.last_pose_at = None;
         self.target_block = None;
         self.instruction_targets.clear();
+        self.edits.clear();
+        self.selection_a = None;
+        self.selection_b = None;
+        self.selection_drag = None;
+        self.hovered = None;
+        self.ghosts_dirty = true;
         if self.atlas_gpu.is_none() {
             self.atlas_unavailable = false;
         }
@@ -1336,9 +1635,58 @@ impl Viewer {
         });
     }
 
+    fn selection_box_for_overlay(&self) -> Option<(Vec3, Vec3)> {
+        let (min, max) = self
+            .selection()
+            .or_else(|| self.pending_corner().map(|a| (a, a)))?;
+        let sx = (max.x - min.x + 1) as f32;
+        let sy = (max.y - min.y + 1) as f32;
+        let sz = (max.z - min.z + 1) as f32;
+        let center = Vec3::new(
+            min.x as f32 + sx * 0.5,
+            min.y as f32 + sy * 0.5,
+            min.z as f32 + sz * 0.5,
+        );
+        let half = Vec3::new(sx * 0.5 + 0.001, sy * 0.5 + 0.001, sz * 0.5 + 0.001);
+        Some((center, half))
+    }
+
+    fn rebuild_ghosts(&mut self) {
+        self.ghosts_dirty = false;
+        self.ghost_lines.clear();
+        self.ghost_triangles.clear();
+        let edits: Vec<((i32, i32, i32), Option<String>)> =
+            self.edits.iter().map(|(&key, block)| (key, block.clone())).collect();
+        for ((x, y, z), block) in edits {
+            let breaking = block.is_none();
+            if breaking {
+                let valid = mesher::entry_at_chunks(&self.chunks, x, y, z)
+                    .map(|entry| (entry.flags & VOXEL_FLAG_RENDER) != 0)
+                    .unwrap_or(false);
+                if !valid {
+                    continue;
+                }
+            }
+            let center = Vec3::new(x as f32 + 0.5, y as f32 + 0.5, z as f32 + 0.5);
+            let fill = if breaking {
+                linear_rgba(COLOR_AMBER, 0.16)
+            } else {
+                linear_rgba(COLOR_AMBER, 0.28)
+            };
+            let wire = if breaking {
+                linear_rgba(COLOR_AMBER, 0.42)
+            } else {
+                linear_rgba(COLOR_AMBER, 0.72)
+            };
+            add_box_triangles(&mut self.ghost_triangles, center, 0.5, fill);
+            add_box_lines(&mut self.ghost_lines, center, 0.501, wire);
+        }
+    }
+
     fn rebuild_overlay(&mut self) {
         self.overlay_lines.clear();
         self.overlay_triangles.clear();
+        self.overlay_always_lines.clear();
 
         let queued_color = linear_rgba(COLOR_AMBER, 0.45);
         let active_color = linear_rgba(COLOR_TEAL, 0.75);
@@ -1383,55 +1731,70 @@ impl Viewer {
                 ring_color,
             );
         }
+
+        // Editor cursor + region box (always visible on top of the terrain).
+        if let (Some(mode), Some(hover)) = (self.edit_mode, self.hovered) {
+            let pos = if mode == EditMode::Place {
+                BlockPos {
+                    x: hover.pos.x + hover.normal[0],
+                    y: hover.pos.y + hover.normal[1],
+                    z: hover.pos.z + hover.normal[2],
+                }
+            } else {
+                hover.pos
+            };
+            add_box_lines(
+                &mut self.overlay_always_lines,
+                Vec3::new(pos.x as f32 + 0.5, pos.y as f32 + 0.5, pos.z as f32 + 0.5),
+                0.51,
+                linear_rgba(COLOR_TEAL, 0.95),
+            );
+        }
+        if let Some((center, half)) = self.selection_box_for_overlay() {
+            add_box_lines_ext(
+                &mut self.overlay_always_lines,
+                center,
+                half,
+                linear_rgba(COLOR_AMBER, 0.95),
+            );
+        }
     }
 
     fn upload_overlay(&mut self) {
-        let upload = |buf: &mut Option<OverlayBuffer>,
-                      vertices: &[OverlayVertex],
-                      device: &wgpu::Device,
-                      queue: &wgpu::Queue| -> u32 {
-            if vertices.is_empty() {
-                if let Some(existing) = buf.as_mut() {
-                    existing.vertices = 0;
-                }
-                return 0;
-            }
-            let bytes: &[u8] = bytemuck::cast_slice(vertices);
-            let needed = bytes.len();
-            let recreate = match buf.as_ref() {
-                Some(existing) => existing.capacity < needed,
-                None => true,
-            };
-            if recreate {
-                let capacity = needed.next_power_of_two().max(256);
-                let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("overlay_vertices"),
-                    size: capacity as u64,
-                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                });
-                *buf = Some(OverlayBuffer {
-                    buffer,
-                    capacity,
-                    vertices: 0,
-                });
-            }
-            let entry = buf.as_mut().unwrap();
-            queue.write_buffer(&entry.buffer, 0, bytes);
-            entry.vertices = vertices.len() as u32;
-            entry.vertices
-        };
         let device = self.device.clone();
         let queue = self.queue.clone();
-        upload(
+        upload_overlay_buffer(
             &mut self.overlay_line_buf,
             &self.overlay_lines,
             &device,
             &queue,
         );
-        upload(
+        upload_overlay_buffer(
             &mut self.overlay_tri_buf,
             &self.overlay_triangles,
+            &device,
+            &queue,
+        );
+        upload_overlay_buffer(
+            &mut self.overlay_always_line_buf,
+            &self.overlay_always_lines,
+            &device,
+            &queue,
+        );
+    }
+
+    fn upload_ghosts(&mut self) {
+        let device = self.device.clone();
+        let queue = self.queue.clone();
+        upload_overlay_buffer(
+            &mut self.ghost_line_buf,
+            &self.ghost_lines,
+            &device,
+            &queue,
+        );
+        upload_overlay_buffer(
+            &mut self.ghost_tri_buf,
+            &self.ghost_triangles,
             &device,
             &queue,
         );
@@ -1456,6 +1819,10 @@ impl Viewer {
         };
         self.aspect = pixel_w as f32 / pixel_h.max(1) as f32;
 
+        if self.ghosts_dirty {
+            self.rebuild_ghosts();
+            self.upload_ghosts();
+        }
         self.rebuild_overlay();
         self.upload_overlay();
 
@@ -1587,8 +1954,16 @@ impl Viewer {
                 }
             }
 
-            // Overlay markers (wire boxes, target fill/outline, bot ring).
+            // Overlay markers (wire boxes, target fill/outline, bot ring,
+            // editor ghosts/cursor/selection).
             pass.set_bind_group(0, &self.camera_bind_group, &[]);
+            if let Some(buf) = &self.ghost_tri_buf {
+                if buf.vertices > 0 {
+                    pass.set_pipeline(&self.overlay_tri_pipeline);
+                    pass.set_vertex_buffer(0, buf.buffer.slice(..));
+                    pass.draw(0..buf.vertices, 0..1);
+                }
+            }
             if let Some(buf) = &self.overlay_tri_buf {
                 if buf.vertices > 0 {
                     pass.set_pipeline(&self.overlay_tri_pipeline);
@@ -1596,9 +1971,23 @@ impl Viewer {
                     pass.draw(0..buf.vertices, 0..1);
                 }
             }
+            if let Some(buf) = &self.ghost_line_buf {
+                if buf.vertices > 0 {
+                    pass.set_pipeline(&self.overlay_line_pipeline);
+                    pass.set_vertex_buffer(0, buf.buffer.slice(..));
+                    pass.draw(0..buf.vertices, 0..1);
+                }
+            }
             if let Some(buf) = &self.overlay_line_buf {
                 if buf.vertices > 0 {
                     pass.set_pipeline(&self.overlay_line_pipeline);
+                    pass.set_vertex_buffer(0, buf.buffer.slice(..));
+                    pass.draw(0..buf.vertices, 0..1);
+                }
+            }
+            if let Some(buf) = &self.overlay_always_line_buf {
+                if buf.vertices > 0 {
+                    pass.set_pipeline(&self.overlay_line_always_pipeline);
                     pass.set_vertex_buffer(0, buf.buffer.slice(..));
                     pass.draw(0..buf.vertices, 0..1);
                 }
@@ -1745,7 +2134,53 @@ fn crop_tile(rgba: &image::RgbaImage, width: u32, height: u32, rect: UvRect) -> 
 
 /* ---------- overlay geometry helpers ---------- */
 
+fn upload_overlay_buffer(
+    buf: &mut Option<OverlayBuffer>,
+    vertices: &[OverlayVertex],
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+) {
+    if vertices.is_empty() {
+        if let Some(existing) = buf.as_mut() {
+            existing.vertices = 0;
+        }
+        return;
+    }
+    let bytes: &[u8] = bytemuck::cast_slice(vertices);
+    let needed = bytes.len();
+    let recreate = match buf.as_ref() {
+        Some(existing) => existing.capacity < needed,
+        None => true,
+    };
+    if recreate {
+        let capacity = needed.next_power_of_two().max(256);
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("overlay_vertices"),
+            size: capacity as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        *buf = Some(OverlayBuffer {
+            buffer,
+            capacity,
+            vertices: 0,
+        });
+    }
+    let entry = buf.as_mut().unwrap();
+    queue.write_buffer(&entry.buffer, 0, bytes);
+    entry.vertices = vertices.len() as u32;
+}
+
 fn add_box_lines(out: &mut Vec<OverlayVertex>, center: Vec3, half: f32, color: [f32; 4]) {
+    add_box_lines_ext(out, center, Vec3::splat(half), color);
+}
+
+fn add_box_lines_ext(
+    out: &mut Vec<OverlayVertex>,
+    center: Vec3,
+    half: Vec3,
+    color: [f32; 4],
+) {
     let corners = [
         Vec3::new(-1.0, -1.0, -1.0),
         Vec3::new(1.0, -1.0, -1.0),
@@ -1772,7 +2207,13 @@ fn add_box_lines(out: &mut Vec<OverlayVertex>, center: Vec3, half: f32, color: [
     ];
     for (a, b) in edges {
         for index in [a, b] {
-            let p = center + corners[index] * half;
+            let corner = corners[index];
+            let p = center
+                + Vec3::new(
+                    corner.x * half.x,
+                    corner.y * half.y,
+                    corner.z * half.z,
+                );
             out.push(OverlayVertex {
                 position: [p.x, p.y, p.z],
                 color,

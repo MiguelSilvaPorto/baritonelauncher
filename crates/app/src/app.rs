@@ -158,8 +158,7 @@ pub struct App {
     pub canceled_seen: HashMap<String, Instant>,
     pub queue_error: Option<String>,
 
-    // Editor / palette (the 3D picking + editing itself is ported in stage 2).
-    pub editor_tool: Option<EditMode>,
+    // Editor / palette (the 3D editing state lives in Viewer).
     pub editor_status: String,
     pub palette_query: String,
     pub palette_category: String,
@@ -242,7 +241,6 @@ impl App {
             composer_full: ComposerState::default(),
             canceled_seen: HashMap::new(),
             queue_error: None,
-            editor_tool: None,
             editor_status: String::new(),
             palette_query: String::new(),
             palette_category: "all".to_string(),
@@ -316,6 +314,90 @@ impl App {
         self.view = view;
         if view == ViewMode::Jogar {
             self.refresh_launch();
+        }
+        if view == ViewMode::Editor {
+            if let Some(viewer) = self.viewer.as_mut() {
+                viewer.set_target_block(None);
+            }
+            self.update_editor_status();
+        }
+    }
+
+    pub fn update_editor_status(&mut self) {
+        let Some(viewer) = self.viewer.as_ref() else {
+            return;
+        };
+        let (total, breaks, builds) = viewer.edit_stats();
+        let region = viewer.selection();
+        let pending = viewer.pending_corner();
+        let place = viewer.place_block().map(str::to_string);
+        let tool = viewer.edit_mode();
+        let mut parts: Vec<String> = Vec::new();
+        if total == 0 {
+            parts.push("nenhuma edição".to_string());
+        } else {
+            parts.push(format!(
+                "{total} edições ({breaks} quebrar / {builds} colocar)"
+            ));
+        }
+        if let Some((min, max)) = region {
+            let size = format!(
+                "{}×{}×{}",
+                max.x - min.x + 1,
+                max.y - min.y + 1,
+                max.z - min.z + 1
+            );
+            parts.push(format!("região {size} em ({}, {}, {})", min.x, min.y, min.z));
+        } else if let Some(p) = pending {
+            parts.push(format!(
+                "canto A em ({}, {}, {}) - clique (ou arraste) o canto oposto",
+                p.x, p.y, p.z
+            ));
+        }
+        if let Some(place) = place {
+            parts.push(format!("bloco: {place}"));
+        }
+        parts.push(
+            if tool.is_some() {
+                "esquerdo edita (arraste marca a região) · direito orbita · meio move"
+            } else {
+                "nenhuma ferramenta ativa - esquerdo orbita"
+            }
+            .to_string(),
+        );
+        self.editor_status = parts.join(" · ");
+    }
+
+    pub fn apply_editor_edits(&mut self) {
+        let Some(viewer) = self.viewer.as_ref() else {
+            return;
+        };
+        let edits = viewer.edits();
+        if edits.is_empty() {
+            return;
+        }
+        match self.core.schematic_apply(&edits) {
+            Ok(result) => {
+                if let Some(viewer) = self.viewer.as_mut() {
+                    viewer.clear_edits();
+                    viewer.clear_selection();
+                }
+                self.queue = self.core.queue_snapshot();
+                if result.breaks == 0 && result.builds == 0 {
+                    self.editor_status =
+                        "As edições já batem com o mundo real - nada pra enfileirar.".to_string();
+                } else {
+                    self.editor_status = format!(
+                        "Na fila: {} blocos pra quebrar e {} pra construir. No criativo o bot pega os blocos sozinho; no survival ele só constrói o que já tem no inventário.",
+                        result.breaks, result.builds
+                    );
+                }
+            }
+            Err(err) => {
+                eprintln!("[editor] aplicar falhou: {err}");
+                self.editor_status =
+                    "Falha ao aplicar as edições - veja o log do app.".to_string();
+            }
         }
     }
 
@@ -624,7 +706,7 @@ impl App {
             .next_state_at
             .min(self.next_pose_at)
             .saturating_duration_since(Instant::now());
-        let rendering_3d = self.view == ViewMode::Viewer
+        let rendering_3d = (self.view == ViewMode::Viewer || self.view == ViewMode::Editor)
             && self.viewer.is_some()
             && (self.status.connected || self.world.chunks_explored > 0);
         if rendering_3d {

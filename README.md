@@ -16,15 +16,17 @@ quê, quando e em que ordem. Ver [`docs/SPEC.md`](docs/SPEC.md) para a especific
 arquitetura e [`docs/CHANGELOG.md`](docs/CHANGELOG.md) para o histórico de mudanças; o índice da
 documentação (com as referências externas oficiais) está em [`docs/README.md`](docs/README.md).
 
-> **Status: app 100% Rust — etapa 2 (shell + backend + viewer 3D wgpu real).** O novo app nativo já
+> **Status: app 100% Rust — etapa 3 (backend + viewer 3D wgpu + editor de schematic reais).** O novo app nativo já
 > compila e roda só com Cargo (`cargo run -p baritone-orchestrator`): shell/rail, HUD de vitais,
 > painel de mobs, fila executando `travel_to`/`explore` de verdade, armazém, Config persistida, aba
 > Jogar (CurseForge/Java/instâncias/mundos/abrir/prévia) e a paleta com os ícones reais do atlas do
 > client jar local. O **viewer 3D agora é nativo em `wgpu`**: chunks reais com texturas do jar
 > local, modelos de bloco assados, luz/tints de bioma, água/lava animadas, céu com ciclo dia/noite,
 > névoa, câmera orbit/pan/zoom/voo, clique no terreno com popup que enfileira "Ir para"/"Explorar
-> daqui" e marcadores das instruções. Ainda faltam nuvens, modelos do jogador/mobs e o editor de
-> schematic (ghosts/regiões) — próxima etapa; o canvas do editor ainda mostra aviso de migração. O
+> daqui" e marcadores das instruções; o **editor de schematic** usa o mesmo renderizador wgpu com
+> ferramentas Selecionar/Colocar/Quebrar, região por dois cliques ou arrasto, ghosts âmbar, hover
+> teal e Aplicar que gera Mine/Build na fila. Ainda faltam nuvens e os modelos do jogador/mobs
+> (hoje anel/label e painel de mobs). O
 > frontend TypeScript/Vite/Three.js e a casca Tauri antigos continuam no repositório **só como
 > referência** dessa portagem e serão removidos no fim — o app novo não depende de `npm`/`node`. Ver
 > "O que falta" abaixo.
@@ -46,8 +48,8 @@ Addon Java (mod-addon/ — NeoForge, real)                    App Rust nativo (c
                          em voxels; recebe instruções/cancelamento — baú ainda não trafega
 ```
 O frontend nativo fica em `crates/app/src/` (`app.rs`, `views.rs`, `theme.rs`, `palette.rs`,
-`renderer.rs`, `mesher.rs`, `block_models.rs`); o viewer 3D já renderiza terreno/fluidos/modelos
-em wgpu; faltam nuvens, modelos de jogador/mobs e o canvas do editor.
+`renderer.rs`, `mesher.rs`, `block_models.rs`); o viewer 3D e o editor já renderizam
+terreno/fluidos/modelos/ghosts/seleção em wgpu; faltam nuvens e os modelos de jogador/mobs.
 
 ## Identidade visual
 
@@ -85,13 +87,12 @@ No Linux, se o ícone não aparecer na barra de tarefas em modo dev, rode
 
 ## O que falta (honesto, sem maquiar)
 
-- **Portagem das nuvens, jogador/mobs e editor para `wgpu` (etapa 3)** — o viewer 3D já renderiza
-  o terreno real em wgpu (chunks, luz, tints de bioma, modelos de bloco, água/lava animadas, céu,
-  dia/noite, névoa, câmera, picking de alvo e marcadores), mas ainda faltam as nuvens reais do jar,
-  o modelo/skin do jogador e os modelos dos mobs (hoje só anel/label e painel/labels), e o canvas do
-  editor de schematic (ghosts âmbar, seleção de região, ferramentas, diff → fila) ainda mostra aviso
-  de migração. O código Three.js legado em `src/` fica como referência até essa etapa e é removido
-  junto com `src-tauri/`/`package.json` no fim.
+- **Nuvens e modelos do jogador/mobs em `wgpu` (etapa 4)** — o viewer e o editor já renderizam
+  todo o terreno/edição em wgpu (chunks, luz, tints, modelos de bloco, fluidos animados, céu,
+  dia/noite, névoa, câmera, picking, alvo/fila, seleção, ghosts e diff → fila), mas ainda faltam as
+  nuvens reais do jar e os modelos do jogador (skin real) e dos mobs (hoje anel/label do bot e
+  painel/labels de mobs). O código Three.js legado em `src/` fica como referência até essa etapa e
+  é removido junto com `src-tauri/`/`package.json` no fim.
 - **Baús e instruções além de `travel_to`/`explore`** — o addon já manda o chunk inteiro
   (`chunk_voxels`) e a fila já executa de verdade pelo canal reverso (o app manda `instruction`/
   `cancel` e recebe `instruction_status` com status e progresso); `StorageIndex` continua vazio (sem
