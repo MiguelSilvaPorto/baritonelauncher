@@ -4,10 +4,12 @@
 //! nothing yet.
 
 use crate::palette::{self, LoadedAtlas};
+use crate::renderer::Viewer;
 use crate::theme;
 use baritone_orchestrator_core::addon_socket::BotPose;
 use baritone_orchestrator_core::instructions::{
-    ExploreParams, ExploreStyle, Instruction, InstructionKind, InstructionTarget,
+    ExploreParams, ExploreStyle, Instruction, InstructionKind, InstructionStatus,
+    InstructionTarget,
 };
 use baritone_orchestrator_core::minecraft_launch::{
     GameStatus, InstanceInfo, LaunchPreview, MinecraftSetup, WorldInfo,
@@ -17,11 +19,11 @@ use baritone_orchestrator_core::player_skin::PlayerSkin;
 use baritone_orchestrator_core::settings::Settings;
 use baritone_orchestrator_core::storage_index::ItemTotal;
 use baritone_orchestrator_core::vitals::Vitals;
-use baritone_orchestrator_core::world_cache::WorldSummary;
+use baritone_orchestrator_core::world_cache::{ChunkPos, DecodedVoxels, WorldSummary};
 use baritone_orchestrator_core::{AppCore, ConnectionStatus};
 use eframe::egui;
-use std::collections::HashMap;
-use std::sync::mpsc::{self, Receiver};
+use std::collections::{HashMap, HashSet};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -169,16 +171,50 @@ pub struct App {
     pub palette_icons: HashMap<String, Option<egui::TextureHandle>>,
     pub skin_texture: Option<(String, egui::TextureHandle)>,
 
+    // 3D viewer + chunk streaming / asset loading.
+    pub viewer: Option<Viewer>,
+    pub chunk_req_tx: Sender<ChunkPos>,
+    pub chunk_res_rx: Receiver<(ChunkPos, Option<DecodedVoxels>)>,
+    pub pending_chunks: HashSet<ChunkPos>,
+    pub block_models_rx: Option<Receiver<Result<Vec<u8>, String>>>,
+    pub block_models_loading: bool,
+    pub block_models_loaded: bool,
+    pub block_models_failed: bool,
+    pub framed_offline: bool,
+    pub target_radius: String,
+    pub target_style: StyleChoice,
+    pub popup_rect: Option<egui::Rect>,
+    pub last_frame_at: Instant,
+    pub frame_dt: f32,
+
     pub launch: LaunchUi,
 }
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, core: AppCore) -> Self {
         theme::install(&cc.egui_ctx);
+        let core = Arc::new(core);
         let settings = Some(core.settings_get());
         let now = Instant::now();
+
+        let (chunk_req_tx, chunk_req_rx) = mpsc::channel::<ChunkPos>();
+        let (chunk_res_tx, chunk_res_rx) =
+            mpsc::channel::<(ChunkPos, Option<DecodedVoxels>)>();
+        {
+            let core = core.clone();
+            std::thread::spawn(move || {
+                while let Ok(pos) = chunk_req_rx.recv() {
+                    let decoded = core.chunk_decoded(pos.x, pos.z);
+                    if chunk_res_tx.send((pos, decoded)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        let viewer = cc.wgpu_render_state.as_ref().map(Viewer::new);
+
         let mut app = Self {
-            core: Arc::new(core),
+            core,
             view: ViewMode::Viewer,
             next_state_at: now,
             next_pose_at: now,
@@ -217,12 +253,42 @@ impl App {
             palette_blocks: Vec::new(),
             palette_icons: HashMap::new(),
             skin_texture: None,
+            viewer,
+            chunk_req_tx,
+            chunk_res_rx,
+            pending_chunks: HashSet::new(),
+            block_models_rx: None,
+            block_models_loading: false,
+            block_models_loaded: false,
+            block_models_failed: false,
+            framed_offline: false,
+            target_radius: String::new(),
+            target_style: StyleChoice::Auto,
+            popup_rect: None,
+            last_frame_at: now,
+            frame_dt: 0.016,
             launch: LaunchUi::default(),
         };
         app.editor_status = "Escolha uma ferramenta e clique no bloco: com Selecionar, clique nos dois cantos (ou arraste de um para o outro) para marcar a região. Com a ferramenta ativa, o esquerdo edita — direito orbita e meio move a câmera.".to_string();
+        app.apply_viewer_settings();
         app.refresh_state();
         app.refresh_pose();
         app
+    }
+
+    pub fn apply_viewer_settings(&mut self) {
+        let Some(settings) = self.settings.clone() else {
+            return;
+        };
+        if let Some(viewer) = &mut self.viewer {
+            viewer.apply_settings(
+                settings.fog_far,
+                settings.mesh_budget_ms,
+                settings.max_pixel_ratio,
+                settings.fps_cap,
+                settings.unfocused_fps,
+            );
+        }
     }
 
     pub fn state_interval(&self) -> Duration {
@@ -264,7 +330,140 @@ impl App {
         self.mobs = self.core.nearby_mobs();
         self.world_time = self.core.world_time();
         self.game_status = self.core.minecraft_game_status();
+
+        if let Some(viewer) = self.viewer.as_mut() {
+            if !self.status.connected
+                && self.world.bot_pos.is_none()
+                && self.world.last_bot_pos.is_some()
+                && !self.framed_offline
+            {
+                self.framed_offline = true;
+                if let Some(pos) = self.world.last_bot_pos {
+                    viewer.frame_on(pos);
+                }
+            }
+            let has_world = self.world.chunks_explored > 0;
+            if !self.status.connected && !has_world {
+                viewer.clear();
+            } else {
+                let ghosts: Vec<(String, bool, i32, i32)> = self
+                    .queue
+                    .iter()
+                    .filter(|item| {
+                        item.target.is_some()
+                            && matches!(
+                                item.status,
+                                InstructionStatus::Queued | InstructionStatus::Active
+                            )
+                    })
+                    .filter_map(|item| {
+                        let target = item.target?;
+                        Some((
+                            item.id.clone(),
+                            item.status == InstructionStatus::Active,
+                            target.x,
+                            target.z,
+                        ))
+                    })
+                    .collect();
+                viewer.set_instruction_targets(ghosts);
+                viewer.set_world_time(self.world_time);
+            }
+        }
+        if !self.status.connected && self.world.chunks_explored == 0 {
+            self.pending_chunks.clear();
+            self.framed_offline = false;
+            // A new connection retries the atlas/models (e.g. the player
+            // installed the client jar in the meantime), like the legacy
+            // viewer's `clear()` did.
+            if self.atlas.is_none() {
+                self.atlas_failed = None;
+            }
+            self.block_models_failed = false;
+        }
         self.maybe_start_atlas_load();
+        self.maybe_start_block_models_load();
+        self.request_chunks();
+    }
+
+    fn request_chunks(&mut self) {
+        let Some(viewer) = self.viewer.as_ref() else {
+            return;
+        };
+        if !self.status.connected && self.world.chunks_explored == 0 {
+            return;
+        }
+        let mut anchors: Vec<(i32, i32)> = Vec::new();
+        if let Some(primary) = self.world.bot_pos.or(self.world.last_bot_pos) {
+            anchors.push((primary.x >> 4, primary.z >> 4));
+        }
+        let focus = viewer.focus_chunk();
+        if !anchors.iter().any(|&(x, z)| x == focus.x && z == focus.z) {
+            anchors.push((focus.x, focus.z));
+        }
+        let mut budget = self
+            .settings
+            .as_ref()
+            .map(|s| s.chunks_per_refresh)
+            .unwrap_or(16);
+        for (ax, az) in anchors {
+            if budget == 0 {
+                break;
+            }
+            let positions = self.core.world_chunks_near(ax, az, 4096);
+            for pos in positions {
+                if budget == 0 {
+                    break;
+                }
+                if !viewer.is_chunk_in_window(pos.x, pos.z) {
+                    continue;
+                }
+                if viewer.has_chunk(pos.x, pos.z) || self.pending_chunks.contains(&pos) {
+                    continue;
+                }
+                self.pending_chunks.insert(pos);
+                if self.chunk_req_tx.send(pos).is_err() {
+                    self.pending_chunks.remove(&pos);
+                    break;
+                }
+                budget -= 1;
+            }
+        }
+    }
+
+    fn process_chunk_results(&mut self) {
+        while let Ok((pos, decoded)) = self.chunk_res_rx.try_recv() {
+            self.pending_chunks.remove(&pos);
+            if let Some(decoded) = decoded {
+                if let Some(viewer) = self.viewer.as_mut() {
+                    viewer.add_chunk(pos, decoded);
+                }
+            }
+        }
+    }
+
+    fn maybe_start_block_models_load(&mut self) {
+        if self.block_models_loaded
+            || self.block_models_loading
+            || self.block_models_failed
+            || self.block_models_rx.is_some()
+        {
+            return;
+        }
+        if self.viewer.is_none() || self.core.mc_version().is_none() {
+            return;
+        }
+        if !self.status.connected && self.world.chunks_explored == 0 {
+            return;
+        }
+        let core = self.core.clone();
+        let (tx, rx) = mpsc::channel();
+        self.block_models_rx = Some(rx);
+        self.block_models_loading = true;
+        std::thread::spawn(move || {
+            let result = core.get_block_models();
+            let _ = tx.send(result);
+        });
     }
 
     pub fn sync_textures(&mut self, ctx: &egui::Context) {
@@ -294,6 +493,9 @@ impl App {
         if self.core.mc_version().is_none() {
             return;
         }
+        if !self.status.connected && self.world.chunks_explored == 0 {
+            return;
+        }
         let core = self.core.clone();
         let (tx, rx) = mpsc::channel();
         self.atlas_rx = Some(rx);
@@ -313,11 +515,17 @@ impl App {
                     match LoadedAtlas::load(ctx, atlas) {
                         Ok(loaded) => {
                             self.palette_blocks = palette::editable_blocks(&loaded.textures);
+                            if let Some(viewer) = self.viewer.as_mut() {
+                                viewer.set_atlas(&loaded);
+                            }
                             self.atlas = Some(loaded);
                             self.palette_icons.clear();
                         }
                         Err(err) => {
                             eprintln!("[atlas] falha ao decodificar o atlas: {err}");
+                            if let Some(viewer) = self.viewer.as_mut() {
+                                viewer.set_atlas_unavailable();
+                            }
                             self.atlas_failed = Some(err);
                         }
                     }
@@ -326,13 +534,43 @@ impl App {
                     self.atlas_rx = None;
                     self.atlas_loading = false;
                     eprintln!("[atlas] falha ao carregar o atlas: {err}");
+                    if let Some(viewer) = self.viewer.as_mut() {
+                        viewer.set_atlas_unavailable();
+                    }
                     self.atlas_failed = Some(err);
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.atlas_rx = None;
                     self.atlas_loading = false;
+                    if let Some(viewer) = self.viewer.as_mut() {
+                        viewer.set_atlas_unavailable();
+                    }
                     self.atlas_failed = Some("falha desconhecida ao carregar o atlas".to_string());
+                }
+            }
+        }
+        if let Some(rx) = &self.block_models_rx {
+            match rx.try_recv() {
+                Ok(Ok(payload)) => {
+                    self.block_models_rx = None;
+                    self.block_models_loading = false;
+                    if let Some(viewer) = self.viewer.as_mut() {
+                        viewer.set_block_models(&payload);
+                    }
+                    self.block_models_loaded = true;
+                }
+                Ok(Err(err)) => {
+                    self.block_models_rx = None;
+                    self.block_models_loading = false;
+                    eprintln!("[models] falha ao carregar os modelos de bloco: {err}");
+                    self.block_models_failed = true;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.block_models_rx = None;
+                    self.block_models_loading = false;
+                    self.block_models_failed = true;
                 }
             }
         }
@@ -348,7 +586,11 @@ impl App {
     pub fn refresh_pose(&mut self) {
         let now = Instant::now();
         self.next_pose_at = now + self.pose_interval();
-        self.last_bot_pose = self.core.bot_pose();
+        let pose = self.core.bot_pose();
+        self.last_bot_pose = pose;
+        if let Some(viewer) = self.viewer.as_mut() {
+            viewer.set_bot_pose(pose);
+        }
         if let Some(until) = self.config_status_until {
             if Instant::now() >= until {
                 self.config_status.clear();
@@ -358,8 +600,14 @@ impl App {
     }
 
     pub fn tick(&mut self, ctx: &egui::Context) {
-        self.poll_assets(ctx);
         let now = Instant::now();
+        self.frame_dt = now
+            .duration_since(self.last_frame_at)
+            .as_secs_f32()
+            .clamp(0.0, 0.1);
+        self.last_frame_at = now;
+        self.process_chunk_results();
+        self.poll_assets(ctx);
         if now >= self.next_state_at {
             self.refresh_state();
         }
@@ -376,7 +624,29 @@ impl App {
             .next_state_at
             .min(self.next_pose_at)
             .saturating_duration_since(Instant::now());
-        ctx.request_repaint_after(wake.min(Duration::from_millis(250)));
+        let rendering_3d = self.view == ViewMode::Viewer
+            && self.viewer.is_some()
+            && (self.status.connected || self.world.chunks_explored > 0);
+        if rendering_3d {
+            let focused = ctx.input(|i| i.focused);
+            let (fps_cap, unfocused_fps) = self
+                .settings
+                .as_ref()
+                .map(|s| (s.fps_cap, s.unfocused_fps))
+                .unwrap_or((0, 5));
+            let cap = if !focused && unfocused_fps > 0 {
+                unfocused_fps
+            } else {
+                fps_cap
+            };
+            if cap > 0 {
+                ctx.request_repaint_after(Duration::from_secs_f32(1.0 / cap as f32));
+            } else {
+                ctx.request_repaint();
+            }
+        } else {
+            ctx.request_repaint_after(wake.min(Duration::from_millis(250)));
+        }
     }
 
     pub fn schedule_settings_save(&mut self) {
@@ -393,6 +663,7 @@ impl App {
             })
             .unwrap_or(true);
         self.settings = Some(effective);
+        self.apply_viewer_settings();
         if intervals_changed {
             let now = Instant::now();
             self.next_state_at = now + self.state_interval();
@@ -516,11 +787,14 @@ impl App {
     }
 
     pub fn explore_params(composer: &ComposerState) -> Option<ExploreParams> {
-        match composer.style {
+        Self::explore_params_raw(&composer.radius, composer.style)
+    }
+
+    pub fn explore_params_raw(radius: &str, style: StyleChoice) -> Option<ExploreParams> {
+        match style {
             StyleChoice::Auto => None,
             style => {
-                let radius = composer
-                    .radius
+                let radius = radius
                     .trim()
                     .parse::<f32>()
                     .ok()

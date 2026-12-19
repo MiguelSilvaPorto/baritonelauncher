@@ -271,12 +271,13 @@ fn view_viewer(app: &mut App, ui: &mut Ui) {
 
 fn viewer_canvas(app: &mut App, ui: &mut Ui) {
     let size = ui.available_size();
-    let (rect, _response) = ui.allocate_exact_size(size, Sense::click_and_drag());
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 0.0, BG_BASE);
 
     let has_world = app.world.chunks_explored > 0;
     if !app.status.connected && !has_world {
+        app.popup_rect = None;
         let centre = rect.center();
         let width = 420.0_f32.min(rect.width() - 40.0);
         let left = centre.x - width / 2.0;
@@ -309,35 +310,298 @@ fn viewer_canvas(app: &mut App, ui: &mut Ui) {
         return;
     }
 
-    // Stage 1: the backend + all 2D views are pure Rust; the wgpu voxel
-    // renderer lands in the next stage. Never fake geometry in the meantime.
-    let centre = rect.center();
-    painter.text(
-        Pos2::new(centre.x, centre.y - 34.0),
-        Align2::CENTER_CENTER,
-        "Renderizador 3D em migração para Rust/wgpu",
-        FontId::new(15.0, FontFamily::Proportional),
-        TEXT,
-    );
-    let detail = format!(
-        "{} chunks reais em cache. O terreno será desenhado pelo renderizador wgpu na próxima etapa; nenhum dado foi inventado aqui.",
-        app.world.chunks_explored
-    );
-    let galley = painter.layout(
-        detail,
-        FontId::new(12.0, FontFamily::Proportional),
-        TEXT3,
-        (rect.width() - 80.0).min(460.0),
-    );
-    painter.galley(
-        Pos2::new(centre.x - galley.size().x / 2.0, centre.y - 10.0),
-        galley,
-        TEXT3,
-    );
+    if app.viewer.is_none() {
+        painter.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            "Renderizador 3D indisponível (wgpu não inicializado)",
+            FontId::new(15.0, FontFamily::Proportional),
+            TEXT,
+        );
+        return;
+    }
+
+    // Camera input (orbit/pan/zoom/fly) before rendering the frame so the
+    // gesture shows up immediately.
+    let drag = response.drag_motion();
+    let scroll = if response.hovered() {
+        ui.input(|i| i.smooth_scroll_delta.y)
+    } else {
+        0.0
+    };
+    let (primary_down, middle_down, secondary_down) = ui.input(|i| {
+        (
+            i.pointer.button_down(egui::PointerButton::Primary),
+            i.pointer.button_down(egui::PointerButton::Middle),
+            i.pointer.button_down(egui::PointerButton::Secondary),
+        )
+    });
+    let keyboard_allowed = !ui.ctx().wants_keyboard_input();
+    let (axis_f, axis_r, axis_u, turbo, precise, focus_pressed, escape_pressed) =
+        if keyboard_allowed {
+            ui.input(|i| {
+                let f = (i.key_down(egui::Key::W) || i.key_down(egui::Key::ArrowUp)) as i32
+                    - (i.key_down(egui::Key::S) || i.key_down(egui::Key::ArrowDown)) as i32;
+                let r = (i.key_down(egui::Key::D) || i.key_down(egui::Key::ArrowRight)) as i32
+                    - (i.key_down(egui::Key::A) || i.key_down(egui::Key::ArrowLeft)) as i32;
+                let u = (i.key_down(egui::Key::E) || i.key_down(egui::Key::Space)) as i32
+                    - i.key_down(egui::Key::Q) as i32;
+                (
+                    f as f32,
+                    r as f32,
+                    u as f32,
+                    i.modifiers.shift,
+                    i.modifiers.alt,
+                    i.key_pressed(egui::Key::F),
+                    i.key_pressed(egui::Key::Escape),
+                )
+            })
+        } else {
+            (0.0, 0.0, 0.0, false, false, false, false)
+        };
+    if let Some(viewer) = app.viewer.as_mut() {
+        if drag != egui::Vec2::ZERO {
+            if middle_down || secondary_down {
+                viewer.pan(drag.x, drag.y);
+            } else if primary_down {
+                viewer.orbit(drag.x, drag.y);
+            }
+        }
+        if scroll != 0.0 {
+            viewer.zoom(scroll);
+        }
+        viewer.move_camera(app.frame_dt, axis_f, axis_r, axis_u, turbo, precise);
+        if focus_pressed {
+            viewer.focus_bot();
+        }
+        if escape_pressed {
+            viewer.set_target_block(None);
+        }
+    }
+
+    let pixels_per_point = ui.ctx().pixels_per_point();
+    let pixel_ratio_cap = app
+        .viewer
+        .as_ref()
+        .map(|v| v.max_pixel_ratio())
+        .unwrap_or(1.0);
+    let scale = pixels_per_point.min(pixel_ratio_cap).max(0.5);
+    let pixel_w = (rect.width() * scale).round().max(1.0) as u32;
+    let pixel_h = (rect.height() * scale).round().max(1.0) as u32;
+    let unfocused = !ui.input(|i| i.focused);
+    let mesh_budget = app
+        .viewer
+        .as_ref()
+        .map(|v| {
+            if unfocused && v.unfocused_fps() > 0 {
+                2.0
+            } else {
+                v.mesh_budget_ms()
+            }
+        })
+        .unwrap_or(8.0);
+    let texture = app
+        .viewer
+        .as_mut()
+        .and_then(|v| v.frame(pixel_w, pixel_h, mesh_budget));
+    if let Some(texture_id) = texture {
+        painter.image(
+            texture_id,
+            rect,
+            Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    } else {
+        painter.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            "Renderizador 3D indisponível",
+            FontId::new(15.0, FontFamily::Proportional),
+            TEXT,
+        );
+    }
+
+    // Click on the terrain picks the target block; clicking the sky clears it.
+    if response.clicked() {
+        let popped = app
+            .popup_rect
+            .map(|r| {
+                response
+                    .interact_pointer_pos()
+                    .map(|p| r.contains(p))
+                    .unwrap_or(false)
+            })
+            .unwrap_or(false);
+        if !popped {
+            if let Some(pointer) = response.interact_pointer_pos() {
+                let ndc = glam::Vec2::new(
+                    ((pointer.x - rect.left()) / rect.width()) * 2.0 - 1.0,
+                    -((pointer.y - rect.top()) / rect.height()) * 2.0 + 1.0,
+                );
+                let picked = app
+                    .viewer
+                    .as_ref()
+                    .and_then(|v| v.pick_block_ndc(ndc))
+                    .map(|hit| hit.pos);
+                if let Some(viewer) = app.viewer.as_mut() {
+                    viewer.set_target_block(picked);
+                }
+            }
+        }
+    }
+
+    // Bot coordinate label above the player marker.
+    let bot_label = app.viewer.as_ref().and_then(|viewer| {
+        let bot = viewer.bot_pos()?;
+        let ndc = viewer.project_ndc(bot + glam::Vec3::Y * 2.25)?;
+        Some((ndc, bot))
+    });
+    if let Some((ndc, bot)) = bot_label {
+        let screen = ndc_to_screen(rect, ndc) + egui::vec2(16.0, -6.0);
+        let text = format!(
+            "{}, {}, {}",
+            bot.x.round() as i32,
+            bot.y.round() as i32,
+            bot.z.round() as i32
+        );
+        let galley = painter.layout_no_wrap(text, FontId::new(11.0, FontFamily::Monospace), TEXT2);
+        let bg = Rect::from_min_size(
+            screen,
+            galley.size() + egui::vec2(12.0, 4.0),
+        );
+        painter.rect_filled(
+            bg,
+            CornerRadius::same(4),
+            Color32::from_rgba_unmultiplied(10, 12, 15, 178),
+        );
+        painter.galley(screen + egui::vec2(6.0, 2.0), galley, TEXT2);
+    }
 
     draw_mobs_panel(&painter, rect, app.mobs.as_ref());
     draw_progress_chip(&painter, rect, &app.status, &app.world);
     draw_hud(&painter, rect, app.vitals.as_ref());
+    draw_target_popup(app, ui.ctx(), rect);
+}
+
+fn ndc_to_screen(rect: Rect, ndc: glam::Vec2) -> Pos2 {
+    Pos2::new(
+        rect.left() + (ndc.x * 0.5 + 0.5) * rect.width(),
+        rect.top() + (-ndc.y * 0.5 + 0.5) * rect.height(),
+    )
+}
+
+fn draw_target_popup(app: &mut App, ctx: &egui::Context, canvas_rect: Rect) {
+    let projected = app.viewer.as_ref().and_then(|viewer| {
+        let block = viewer.target_block()?;
+        let center = glam::Vec3::new(
+            block.x as f32 + 0.5,
+            block.y as f32 + 0.5,
+            block.z as f32 + 0.5,
+        );
+        let ndc = viewer.project_ndc(center)?;
+        Some((block, ndc_to_screen(canvas_rect, ndc) - egui::vec2(0.0, 12.0)))
+    });
+    let Some((block, anchor)) = projected else {
+        app.popup_rect = None;
+        return;
+    };
+
+    let mut travel = false;
+    let mut explore = false;
+    let mut dismiss = false;
+    let area = egui::Area::new(egui::Id::new("target_popup"))
+        .order(egui::Order::Foreground)
+        .pivot(egui::Align2::CENTER_BOTTOM)
+        .fixed_pos(anchor)
+        .constrain(true)
+        .show(ctx, |ui| {
+            egui::Frame::new()
+                .fill(BG_PANEL)
+                .stroke(Stroke::new(1.0_f32, AMBER))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::same(10))
+                .show(ui, |ui| {
+                    ui.label(mono(format!("{}, {}, {}", block.x, block.y, block.z)).color(TEXT));
+                    ui.horizontal(|ui| {
+                        text_input(ui, &mut app.target_radius, "raio 256", 88.0);
+                        egui::ComboBox::from_id_salt("target_style")
+                            .selected_text(app.target_style.label())
+                            .width(98.0)
+                            .show_ui(ui, |ui| {
+                                for style in [
+                                    StyleChoice::Auto,
+                                    StyleChoice::Circles,
+                                    StyleChoice::Zigzag,
+                                ] {
+                                    ui.selectable_value(
+                                        &mut app.target_style,
+                                        style,
+                                        style.label(),
+                                    );
+                                }
+                            });
+                    });
+                    ui.horizontal(|ui| {
+                        let travel_btn = egui::Button::new(
+                            RichText::new("Ir para").color(AMBER).size(12.0).strong(),
+                        )
+                        .fill(AMBER_DIM)
+                        .stroke(Stroke::new(1.0_f32, AMBER))
+                        .corner_radius(CornerRadius::same(6));
+                        if ui.add(travel_btn).clicked() {
+                            travel = true;
+                        }
+                        if ghost_button(ui, "Explorar daqui").clicked() {
+                            explore = true;
+                        }
+                        if flat_button(ui, "×").clicked() {
+                            dismiss = true;
+                        }
+                    });
+                });
+        });
+    app.popup_rect = Some(area.response.rect);
+
+    if dismiss {
+        if let Some(viewer) = app.viewer.as_mut() {
+            viewer.set_target_block(None);
+        }
+        app.popup_rect = None;
+        return;
+    }
+    if travel {
+        app.push_queue(
+            InstructionKind::TravelTo,
+            Some(InstructionTarget {
+                x: block.x,
+                z: block.z,
+            }),
+            None,
+        );
+        if app.queue_error.is_none() {
+            if let Some(viewer) = app.viewer.as_mut() {
+                viewer.set_target_block(None);
+            }
+            app.popup_rect = None;
+        }
+    }
+    if explore {
+        let explore = App::explore_params_raw(&app.target_radius, app.target_style);
+        app.push_queue(
+            InstructionKind::Explore,
+            Some(InstructionTarget {
+                x: block.x,
+                z: block.z,
+            }),
+            explore,
+        );
+        if app.queue_error.is_none() {
+            if let Some(viewer) = app.viewer.as_mut() {
+                viewer.set_target_block(None);
+            }
+            app.popup_rect = None;
+        }
+    }
 }
 
 fn draw_progress_chip(

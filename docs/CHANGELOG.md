@@ -12,6 +12,24 @@ Notable user-facing changes to **Baritone Orchestrator** are documented here. Th
 
 ### Added
 
+- **Viewer 3D nativo em `wgpu` (etapa 2)**: o canvas 3D do viewer agora é renderizado em Rust puro
+  pelo `crates/app/src/renderer.rs` + `mesher.rs` + `block_models.rs` direto pelo device wgpu do
+  eframe (sem WebGL/Three.js): os chunks reais do `WorldCache` (paleta + índices + luz + tints de
+  bioma por coluna) viram malhas com face culling entre blocos/chunks, luz suave por canto
+  (`lightCurve` do jogo), tints de grama/folhagem/água reais, camada de overlay do capim, água
+  translúcida e lava/flúidos com frames animados do atlas; blocos com modelo assado (tocha,
+  escada, cerca, flor...) usam a geometria real do `get_block_models`. Atlas de texturas do jar
+  local com mipmaps/folga, céu em gradiente com ciclo dia/noite pela `world_time` real (congela sem
+  jogo), névoa, streaming de chunks em thread de fundo priorizado por distância ao bot/câmera com
+  janela histerética (descarta e re-pede ao voltar), câmera orbit/pan/zoom + voo WASD/QE/Shift/Alt,
+  F foca o bot, Esc limpa o alvo, clique no terreno escolhe o bloco alvo (DDA nos voxels) com popup
+  PT-BR de "Ir para"/"Explorar daqui" enfileirando de verdade, caixas de arame âmbar/teal para as
+  instruções com alvo e anel/label teal na posição real do bot; HUD, painel de mobs, chip de
+  progresso, painel da fila e Config (fog, orçamento de malha, pixel ratio, FPS em foco/sem foco)
+  seguem reais como na etapa 1. Ainda faltam nesta portagem: nuvens, modelos do jogador/mobs e o
+  editor (ghosts/regiões) — próxima etapa; os arquivos TypeScript/Tauri legados continuam só de
+  referência.
+
 - **App nativo 100% Rust (etapa 1 — sem Tauri/Node no app novo)**: o app agora é um workspace Cargo
   com `crates/core` (todo o backend real — cache/log do mundo, socket do addon, fila, diff de
   schematic, preferências, extração de atlas/modelos do jar local, lançamento do Minecraft — sem

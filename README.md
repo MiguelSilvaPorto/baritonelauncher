@@ -16,15 +16,18 @@ quê, quando e em que ordem. Ver [`docs/SPEC.md`](docs/SPEC.md) para a especific
 arquitetura e [`docs/CHANGELOG.md`](docs/CHANGELOG.md) para o histórico de mudanças; o índice da
 documentação (com as referências externas oficiais) está em [`docs/README.md`](docs/README.md).
 
-> **Status: app 100% Rust — etapa 1 (shell + backend + views 2D reais).** O novo app nativo já
+> **Status: app 100% Rust — etapa 2 (shell + backend + viewer 3D wgpu real).** O novo app nativo já
 > compila e roda só com Cargo (`cargo run -p baritone-orchestrator`): shell/rail, HUD de vitais,
 > painel de mobs, fila executando `travel_to`/`explore` de verdade, armazém, Config persistida, aba
 > Jogar (CurseForge/Java/instâncias/mundos/abrir/prévia) e a paleta com os ícones reais do atlas do
-> client jar local. O canvas 3D do viewer e o editor de schematic (ghosts/picking) mostram um aviso
-> honesto de migração nesta etapa; o renderizador `wgpu` entra na etapa seguinte. O frontend
-> TypeScript/Vite/Three.js e a casca Tauri antigos continuam no repositório **só como referência**
-> dessa portagem e serão removidos no fim — o app novo não depende de `npm`/`node`. Ver "O que
-> falta" abaixo.
+> client jar local. O **viewer 3D agora é nativo em `wgpu`**: chunks reais com texturas do jar
+> local, modelos de bloco assados, luz/tints de bioma, água/lava animadas, céu com ciclo dia/noite,
+> névoa, câmera orbit/pan/zoom/voo, clique no terreno com popup que enfileira "Ir para"/"Explorar
+> daqui" e marcadores das instruções. Ainda faltam nuvens, modelos do jogador/mobs e o editor de
+> schematic (ghosts/regiões) — próxima etapa; o canvas do editor ainda mostra aviso de migração. O
+> frontend TypeScript/Vite/Three.js e a casca Tauri antigos continuam no repositório **só como
+> referência** dessa portagem e serão removidos no fim — o app novo não depende de `npm`/`node`. Ver
+> "O que falta" abaixo.
 
 ## Arquitetura
 
@@ -42,8 +45,9 @@ Addon Java (mod-addon/ — NeoForge, real)                    App Rust nativo (c
                          manda vitais, posição + rotação, skin do jogador, mobs ao redor e o chunk
                          em voxels; recebe instruções/cancelamento — baú ainda não trafega
 ```
-O frontend nativo fica em `crates/app/src/` (`app.rs`, `views.rs`, `theme.rs`, `palette.rs`); o
-renderizador 3D wgpu ainda está em portagem.
+O frontend nativo fica em `crates/app/src/` (`app.rs`, `views.rs`, `theme.rs`, `palette.rs`,
+`renderer.rs`, `mesher.rs`, `block_models.rs`); o viewer 3D já renderiza terreno/fluidos/modelos
+em wgpu; faltam nuvens, modelos de jogador/mobs e o canvas do editor.
 
 ## Identidade visual
 
@@ -81,11 +85,13 @@ No Linux, se o ícone não aparecer na barra de tarefas em modo dev, rode
 
 ## O que falta (honesto, sem maquiar)
 
-- **Portagem do viewer 3D e do editor para `wgpu` (etapa 2)** — o app novo é 100% Rust, mas o
-  canvas 3D ainda mostra um aviso de migração: faltam o renderizador wgpu dos chunks (voxels, luz,
-  tints de bioma, modelos de bloco, céu/dia-noite/nuvens, jogador/skin e mobs) e o editor
-  (picking DDA, regiões, ghosts âmbar, diff → fila). O código Three.js/WebGL em `src/` fica como
-  referência até essa etapa e é removido junto com `src-tauri/`/`package.json` no fim.
+- **Portagem das nuvens, jogador/mobs e editor para `wgpu` (etapa 3)** — o viewer 3D já renderiza
+  o terreno real em wgpu (chunks, luz, tints de bioma, modelos de bloco, água/lava animadas, céu,
+  dia/noite, névoa, câmera, picking de alvo e marcadores), mas ainda faltam as nuvens reais do jar,
+  o modelo/skin do jogador e os modelos dos mobs (hoje só anel/label e painel/labels), e o canvas do
+  editor de schematic (ghosts âmbar, seleção de região, ferramentas, diff → fila) ainda mostra aviso
+  de migração. O código Three.js legado em `src/` fica como referência até essa etapa e é removido
+  junto com `src-tauri/`/`package.json` no fim.
 - **Baús e instruções além de `travel_to`/`explore`** — o addon já manda o chunk inteiro
   (`chunk_voxels`) e a fila já executa de verdade pelo canal reverso (o app manda `instruction`/
   `cancel` e recebe `instruction_status` com status e progresso); `StorageIndex` continua vazio (sem
@@ -136,8 +142,10 @@ No Linux, se o ícone não aparecer na barra de tarefas em modo dev, rode
   tarefas de fundo), `world_cache.rs`, `world_store.rs`, `addon_socket.rs`, `instructions.rs`,
   `schematic.rs`, `settings.rs`, `texture_atlas.rs`, `block_models.rs`, `minecraft_launch.rs`...
 - `crates/app/src/` — frontend nativo Rust (`egui`/`eframe` + `wgpu`): `main.rs`, `app.rs`
-  (polling/estado), `views.rs` (rail + seis views), `theme.rs` (tokens visuais), `palette.rs`
-  (atlas + ícones da paleta).
+  (polling/estado/streaming de chunks), `views.rs` (rail + seis views), `theme.rs` (tokens visuais),
+  `palette.rs` (atlas + ícones da paleta), `renderer.rs` (viewer 3D wgpu: câmera, céu, névoa,
+  overlays), `mesher.rs` (malhas de chunk, luz, fluidos, picking) e `block_models.rs` (decoder de
+  modelos assados).
 - `src/` e `src-tauri/` — frontend TypeScript/Three.js e casca Tauri **legados**, mantidos só como
   referência para a portagem do renderizador 3D até a limpeza final (não adicione features aqui).
 - `mod-addon/` — addon Java real (NeoForge), ver [`mod-addon/README.md`](mod-addon/README.md).

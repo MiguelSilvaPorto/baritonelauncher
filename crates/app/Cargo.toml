@@ -16,3 +16,5 @@ wgpu = "24.0.5"
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 base64 = "0.23.1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+bytemuck = { version = "1", features = ["derive"] }
+glam = "0.30"
