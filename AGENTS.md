@@ -3,82 +3,7 @@
 > **Mirror:** [`CLAUDE.md`](CLAUDE.md) is a byte-for-byte copy of this file. Every edit here must be
 > applied to both — the cheap way is `cp AGENTS.md CLAUDE.md` after editing.
 
-## 1. What it is
-
-A desktop app written **100% in Rust** (Cargo workspace: `crates/core` + `crates/app`, egui/eframe +
-wgpu; no Tauri, no Node/npm/Vite, no WebView/JS) that orchestrates a **Baritone** (Minecraft
-pathfinding mod) bot from outside the game: its own world viewer, an instruction queue, a
-WorldEdit-style schematic editor, and a chest/storage index. Full product spec in
-[`docs/SPEC.md`](docs/SPEC.md). The Minecraft side is a Java NeoForge addon in `mod-addon/`; the
-desktop app itself is pure Rust and needs only Cargo to build/run.
-
-> Status: **pure-Rust app complete (stage 5 cleanup done)**. Identifier:
-> `dev.baritone.orchestrator`. `crates/core` holds the real domain logic (world cache/log, addon
-> socket, queue, schematic diff, settings, Minecraft asset extraction) with no Tauri dependency;
-> `crates/app` is the native egui/eframe + wgpu UI: real HUD, Fila, Armazém, Config, Jogar,
-> palette/atlas, wgpu terrain viewer (chunks, textures, block models, fluids, sky/day-night, vanilla
-> clouds, real player skin/model wide+slim, real mob models/labels, fog, camera, target picking +
-> queue popup, instruction markers) and the wgpu schematic editor (select/place/break tools, region
-> selection, amber ghosts, hover cursor, apply→queue). Chest data and `minecraft-data` ingestion do
-> not exist yet — see "Known gaps" below and in `README.md` before claiming something works.
-
-## 2. Where you are
-
-At the repository root — the app directory. It contains:
-
-- `Cargo.toml` — workspace root (`crates/core`, `crates/app`).
-- `crates/core/src/` — pure-Rust domain core: `lib.rs` (`AppCore`/`AppState` + background tasks) +
-  one module per domain concept (`world_cache.rs`, `world_store.rs`, `addon_socket.rs`,
-  `instructions.rs`, `schematic.rs`, `settings.rs`, `storage_index.rs`, `items.rs`, `vitals.rs`,
-  `time_estimate.rs`, `mobs.rs`, `player_skin.rs`, `texture_atlas.rs`, `block_models.rs`,
-  `minecraft_launch.rs`). No Tauri/IPC types; tests live here. Asset caches derived from the
-  user's local client jar live in the gitignored `crates/core/.cache/`.
-- `crates/app/src/` — native egui/eframe frontend: `main.rs` (window/run), `app.rs` (polling,
-  snapshots, settings debounce, asset loading, chunk worker, launch state), `theme.rs` (visual
-  tokens), `views.rs` (titlebar/rail + six views + projected mob labels), `palette.rs` (atlas decode
-  + block palette + clouds image), `renderer.rs` (wgpu offscreen 3D viewer, camera,
-  sky/fog/clouds/model pipelines/overlays), `mesher.rs` (CPU chunk meshing, fluids, lighting,
-  picking), `block_models.rs` (payload decoder/variant matching), `models.rs` (player + mob
-  ModelPart.Cube geometry/UVs, 20 Hz animations, walk cycle, mob kind → model/texture mapping).
-- `mod-addon/` — **real NeoForge project** (from the official MDK), bridges Baritone to the socket
-  above. See its `README.md` for what's implemented vs. still missing.
-- `docs/SPEC.md` — the full product/architecture spec. Treat it as the source of truth for behavior
-  that isn't implemented yet; don't re-derive decisions it already made.
-- `docs/CHANGELOG.md` — user-facing history; every change updates `[Não lançado]` at the top.
-- `docs/PROTOCOL.md`, `docs/CONFIG.md`, `docs/README.md` — socket protocol, Config fields, doc
-  index. `scripts/agents` — multi-agent worktree/reservation workflow (section 9).
-
-The egui UI is immediate-mode: `views::draw(app, ctx)` lays out titlebar, left rail and the active
-view from `ViewMode` every frame; no DOM, HTML, CSS or JS is involved.
-
-## 3. Stack
-
-- **App:** Rust (edition 2021) · Cargo workspace (`crates/core`, `crates/app`) ·
-  `eframe`/`egui` 0.31 + `egui-wgpu`/`wgpu` 24 (native window + GPU rendering, no WebView) ·
-  `serde`/`serde_json` · `tokio` (powers `addon_socket.rs`, the local TCP server the Java addon
-  connects to) · `flate2` (zlib payloads: `chunk_voxels` and the persisted `world.log`) ·
-  `image`/`zip`/`base64` (read-only local jar/texture extraction in `texture_atlas.rs` and
-  `block_models.rs`, see rule 10 below).
-- **Styling:** `crates/app/src/theme.rs` holds the fixed dark tokens from `docs/SPEC.md`
-  ("Identidade visual") — bg base `#0a0c0f`, panels `#101317`/`#14181d`, borders `#1f242b`/`#262c34`,
-  text `#e7eaee`/`#9aa2ad`/`#7c8592`, amber `#f2b155`, teal `#5eead4`, success `#4ade80`, danger
-  `#f2555f`. Don't add colors without updating the spec table and `theme.rs` first.
-- **Addon:** Java 25 · NeoForge (ModDevGradle) · `mod-addon/`, a normal Gradle project you build with
-  `./gradlew` from inside that directory — it is not part of the Cargo build (it must stay Java to
-  load inside Minecraft next to Baritone).
-
-## 4. Commands (pure-Rust app — no Node/npm required)
-
-```bash
-cargo run -p baritone-orchestrator   # builds and runs the full native app (egui + wgpu)
-cargo check --workspace              # type-check core + app
-cargo test --workspace               # core + app tests (atlas/entity tests skip if no local jar)
-cargo build -p baritone-orchestrator # debug binary target/debug/baritone-orchestrator(.exe)
-```
-
-There is no Node/npm/Vite/Tauri toolchain anymore — don't reintroduce one.
-
-## 5. Non-negotiable rules
+## 1. Non-negotiable rules
 
 1. **No fabricated data in shipped UI.** Every `AppCore` method in `crates/core/src/lib.rs`
    returns real state — `connection_status`/`vitals_snapshot` reflect the addon's actual socket
@@ -122,6 +47,81 @@ There is no Node/npm/Vite/Tauri toolchain anymore — don't reintroduce one.
     the gitignored `crates/core/.cache/`. If you extend asset ingestion (models, sounds,
     `minecraft-data` itself), follow the same pattern: read from what's already installed, cache
     outside git, never fetch from Mojang's CDN or vendor a copy into the repo.
+
+## 2. What it is
+
+A desktop app written **100% in Rust** (Cargo workspace: `crates/core` + `crates/app`, egui/eframe +
+wgpu; no Tauri, no Node/npm/Vite, no WebView/JS) that orchestrates a **Baritone** (Minecraft
+pathfinding mod) bot from outside the game: its own world viewer, an instruction queue, a
+WorldEdit-style schematic editor, and a chest/storage index. Full product spec in
+[`docs/SPEC.md`](docs/SPEC.md). The Minecraft side is a Java NeoForge addon in `mod-addon/`; the
+desktop app itself is pure Rust and needs only Cargo to build/run.
+
+> Status: **pure-Rust app complete (stage 5 cleanup done)**. Identifier:
+> `dev.baritone.orchestrator`. `crates/core` holds the real domain logic (world cache/log, addon
+> socket, queue, schematic diff, settings, Minecraft asset extraction) with no Tauri dependency;
+> `crates/app` is the native egui/eframe + wgpu UI: real HUD, Fila, Armazém, Config, Jogar,
+> palette/atlas, wgpu terrain viewer (chunks, textures, block models, fluids, sky/day-night, vanilla
+> clouds, real player skin/model wide+slim, real mob models/labels, fog, camera, target picking +
+> queue popup, instruction markers) and the wgpu schematic editor (select/place/break tools, region
+> selection, amber ghosts, hover cursor, apply→queue). Chest data and `minecraft-data` ingestion do
+> not exist yet — see "Known gaps" below and in `README.md` before claiming something works.
+
+## 3. Where you are
+
+At the repository root — the app directory. It contains:
+
+- `Cargo.toml` — workspace root (`crates/core`, `crates/app`).
+- `crates/core/src/` — pure-Rust domain core: `lib.rs` (`AppCore`/`AppState` + background tasks) +
+  one module per domain concept (`world_cache.rs`, `world_store.rs`, `addon_socket.rs`,
+  `instructions.rs`, `schematic.rs`, `settings.rs`, `storage_index.rs`, `items.rs`, `vitals.rs`,
+  `time_estimate.rs`, `mobs.rs`, `player_skin.rs`, `texture_atlas.rs`, `block_models.rs`,
+  `minecraft_launch.rs`). No Tauri/IPC types; tests live here. Asset caches derived from the
+  user's local client jar live in the gitignored `crates/core/.cache/`.
+- `crates/app/src/` — native egui/eframe frontend: `main.rs` (window/run), `app.rs` (polling,
+  snapshots, settings debounce, asset loading, chunk worker, launch state), `theme.rs` (visual
+  tokens), `views.rs` (titlebar/rail + six views + projected mob labels), `palette.rs` (atlas decode
+  + block palette + clouds image), `renderer.rs` (wgpu offscreen 3D viewer, camera,
+  sky/fog/clouds/model pipelines/overlays), `mesher.rs` (CPU chunk meshing, fluids, lighting,
+  picking), `block_models.rs` (payload decoder/variant matching), `models.rs` (player + mob
+  ModelPart.Cube geometry/UVs, 20 Hz animations, walk cycle, mob kind → model/texture mapping).
+- `mod-addon/` — **real NeoForge project** (from the official MDK), bridges Baritone to the socket
+  above. See its `README.md` for what's implemented vs. still missing.
+- `docs/SPEC.md` — the full product/architecture spec. Treat it as the source of truth for behavior
+  that isn't implemented yet; don't re-derive decisions it already made.
+- `docs/CHANGELOG.md` — user-facing history; every change updates `[Não lançado]` at the top.
+- `docs/PROTOCOL.md`, `docs/CONFIG.md`, `docs/README.md` — socket protocol, Config fields, doc
+  index. `scripts/agents` — multi-agent worktree/reservation workflow (section 9).
+
+The egui UI is immediate-mode: `views::draw(app, ctx)` lays out titlebar, left rail and the active
+view from `ViewMode` every frame; no DOM, HTML, CSS or JS is involved.
+
+## 4. Stack
+
+- **App:** Rust (edition 2021) · Cargo workspace (`crates/core`, `crates/app`) ·
+  `eframe`/`egui` 0.31 + `egui-wgpu`/`wgpu` 24 (native window + GPU rendering, no WebView) ·
+  `serde`/`serde_json` · `tokio` (powers `addon_socket.rs`, the local TCP server the Java addon
+  connects to) · `flate2` (zlib payloads: `chunk_voxels` and the persisted `world.log`) ·
+  `image`/`zip`/`base64` (read-only local jar/texture extraction in `texture_atlas.rs` and
+  `block_models.rs`, see rule 10 in section 1).
+- **Styling:** `crates/app/src/theme.rs` holds the fixed dark tokens from `docs/SPEC.md`
+  ("Identidade visual") — bg base `#0a0c0f`, panels `#101317`/`#14181d`, borders `#1f242b`/`#262c34`,
+  text `#e7eaee`/`#9aa2ad`/`#7c8592`, amber `#f2b155`, teal `#5eead4`, success `#4ade80`, danger
+  `#f2555f`. Don't add colors without updating the spec table and `theme.rs` first.
+- **Addon:** Java 25 · NeoForge (ModDevGradle) · `mod-addon/`, a normal Gradle project you build with
+  `./gradlew` from inside that directory — it is not part of the Cargo build (it must stay Java to
+  load inside Minecraft next to Baritone).
+
+## 5. Commands (pure-Rust app — no Node/npm required)
+
+```bash
+cargo run -p baritone-orchestrator   # builds and runs the full native app (egui + wgpu)
+cargo check --workspace              # type-check core + app
+cargo test --workspace               # core + app tests (atlas/entity tests skip if no local jar)
+cargo build -p baritone-orchestrator # debug binary target/debug/baritone-orchestrator(.exe)
+```
+
+There is no Node/npm/Vite/Tauri toolchain anymore — don't reintroduce one.
 
 ## 6. Architecture at a glance
 
@@ -244,7 +244,6 @@ There is no Node/npm/Vite/Tauri toolchain anymore — don't reintroduce one.
   messages) are in Brazilian Portuguese — see rule 5 above.
 - Keep comments concise; add them only to explain non-obvious behavior or point back to the relevant
   `docs/SPEC.md` section, not to restate what the code already says.
-
 
 ## 9. Parallel work: `scripts/agents` (worktree, reservations, queue)
 

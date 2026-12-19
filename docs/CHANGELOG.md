@@ -10,6 +10,14 @@ Notable user-facing changes to **Baritone Orchestrator** are documented here. Th
 
 ## [Não lançado]
 
+### Changed
+
+- **Regras no topo do `AGENTS.md`/`CLAUDE.md`**: a seção **Non-negotiable rules** agora é a
+  seção 1, logo depois do título/nota de espelho, para que as regras obrigatórias apareçam nas
+  primeiras linhas ao abrir o arquivo; as demais seções foram renumeradas (2–9) mantendo os nomes,
+  o conteúdo e a numeração das regras 1–10 (referências como `section 9` e `rule 10` seguem
+  válidas, com a nota do fluxo `finish` no Windows). `CLAUDE.md` continua cópia byte a byte.
+
 ### Added
 
 - **Nuvens vanilla, modelo real do jogador e mobs no viewer wgpu (etapa 4)**: o renderizador 3D
