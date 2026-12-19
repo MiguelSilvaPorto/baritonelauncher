@@ -12,6 +12,21 @@ Notable user-facing changes to **Baritone Orchestrator** are documented here. Th
 
 ### Added
 
+- **App nativo 100% Rust (etapa 1 — sem Tauri/Node no app novo)**: o app agora é um workspace Cargo
+  com `crates/core` (todo o backend real — cache/log do mundo, socket do addon, fila, diff de
+  schematic, preferências, extração de atlas/modelos do jar local, lançamento do Minecraft — sem
+  nenhuma dependência de Tauri) e `crates/app` (janela nativa `egui`/`eframe` + `wgpu`, sem WebView,
+  HTML, CSS ou JavaScript). Nesta etapa a UI Rust já cobre de verdade o shell/rail, HUD de vitais,
+  painel de mobs, fila (enfileirar/cancelar/status/progresso reais), armazém, Config com gravação
+  com debounce, aba Jogar (instâncias/mundos/abrir/prévia) e a paleta do editor com os ícones reais
+  do atlas; o canvas 3D do viewer e do editor mostra um aviso honesto de migração e o renderizador
+  wgpu (chunks, modelos de bloco, jogador/mobs, céu/nuvos, picking/ghosts) entra na próxima etapa.
+  O frontend TypeScript/Vite/Three.js e a casca Tauri antigos ficam no repositório só como
+  referência até a paridade e serão removidos no fim — o app novo já compila e roda só com
+  `cargo run -p baritone-orchestrator` (sem `npm`/`node`). Também corrigido no caminho: o log do
+  mundo abria somente-append e falhava ao truncar registro corrompido no Windows, e a detecção de
+  jar/CurseForge agora usa o home do usuário também no Windows.
+
 - **Coordenação multiagente importada do winerust (`scripts/agents`)**: quadro de tarefas, worktree
   e branch isolados por tarefa, reservas ("claims") de arquivos/pastas com fila, empréstimo entre
   tarefas, previsão de conflitos e `finish` com testes/merge/push. O script (Python stdlib) foi

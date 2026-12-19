@@ -1,0 +1,18 @@
+[package]
+name = "baritone-orchestrator"
+version.workspace = true
+edition.workspace = true
+description = "Baritone Orchestrator - pure Rust desktop app (egui + wgpu)"
+
+[[bin]]
+name = "baritone-orchestrator"
+path = "src/main.rs"
+
+[dependencies]
+baritone-orchestrator-core = { path = "../core" }
+eframe = { version = "0.31.1", default-features = false, features = ["default_fonts", "wgpu", "accesskit", "x11", "wayland"] }
+egui-wgpu = "0.31.1"
+wgpu = "24.0.5"
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+base64 = "0.23.1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }

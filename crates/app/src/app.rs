@@ -1,0 +1,688 @@
+//! Application state, polling and background asset loading for the pure-Rust
+//! egui frontend. All data shown comes from [`AppCore`] (or from the locally
+//! installed client jar); empty states are rendered honestly when there is
+//! nothing yet.
+
+use crate::palette::{self, LoadedAtlas};
+use crate::theme;
+use baritone_orchestrator_core::addon_socket::BotPose;
+use baritone_orchestrator_core::instructions::{
+    ExploreParams, ExploreStyle, Instruction, InstructionKind, InstructionTarget,
+};
+use baritone_orchestrator_core::minecraft_launch::{
+    GameStatus, InstanceInfo, LaunchPreview, MinecraftSetup, WorldInfo,
+};
+use baritone_orchestrator_core::mobs::MobSnapshot;
+use baritone_orchestrator_core::player_skin::PlayerSkin;
+use baritone_orchestrator_core::settings::Settings;
+use baritone_orchestrator_core::storage_index::ItemTotal;
+use baritone_orchestrator_core::vitals::Vitals;
+use baritone_orchestrator_core::world_cache::WorldSummary;
+use baritone_orchestrator_core::{AppCore, ConnectionStatus};
+use eframe::egui;
+use std::collections::HashMap;
+use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewMode {
+    Viewer,
+    Editor,
+    Fila,
+    Armazem,
+    Config,
+    Jogar,
+}
+
+impl ViewMode {
+    pub const ALL: [ViewMode; 6] = [
+        ViewMode::Viewer,
+        ViewMode::Editor,
+        ViewMode::Fila,
+        ViewMode::Armazem,
+        ViewMode::Config,
+        ViewMode::Jogar,
+    ];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            ViewMode::Viewer => "Viewer",
+            ViewMode::Editor => "Editor de schematic",
+            ViewMode::Fila => "Fila",
+            ViewMode::Armazem => "Armazém",
+            ViewMode::Config => "Configurações",
+            ViewMode::Jogar => "Jogar (abrir o Minecraft)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StyleChoice {
+    Auto,
+    Circles,
+    Zigzag,
+}
+
+impl StyleChoice {
+    pub fn label(self) -> &'static str {
+        match self {
+            StyleChoice::Auto => "automático",
+            StyleChoice::Circles => "círculos",
+            StyleChoice::Zigzag => "zigue-zague",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ComposerState {
+    pub x: String,
+    pub z: String,
+    pub radius: String,
+    pub style: StyleChoice,
+}
+
+impl Default for ComposerState {
+    fn default() -> Self {
+        Self {
+            x: String::new(),
+            z: String::new(),
+            radius: String::new(),
+            style: StyleChoice::Auto,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditMode {
+    Select,
+    Place,
+    Break,
+}
+
+pub struct LaunchUi {
+    pub loaded: bool,
+    pub setup: Option<MinecraftSetup>,
+    pub instances: Vec<InstanceInfo>,
+    pub worlds: Vec<WorldInfo>,
+    pub instance_id: Option<String>,
+    pub status: String,
+    pub status_error: bool,
+    pub preview: Option<LaunchPreview>,
+    pub loading: bool,
+}
+
+impl Default for LaunchUi {
+    fn default() -> Self {
+        Self {
+            loaded: false,
+            setup: None,
+            instances: Vec::new(),
+            worlds: Vec::new(),
+            instance_id: None,
+            status: String::new(),
+            status_error: false,
+            preview: None,
+            loading: false,
+        }
+    }
+}
+
+pub struct App {
+    pub core: Arc<AppCore>,
+    pub view: ViewMode,
+    pub next_state_at: Instant,
+    pub next_pose_at: Instant,
+
+    pub status: ConnectionStatus,
+    pub world: WorldSummary,
+    pub queue: Vec<Instruction>,
+    pub totals: Vec<ItemTotal>,
+    pub vitals: Option<Vitals>,
+    pub skin: Option<PlayerSkin>,
+    pub mobs: Option<MobSnapshot>,
+    pub world_time: Option<u32>,
+    pub game_status: GameStatus,
+    pub last_bot_pose: Option<BotPose>,
+
+    pub settings: Option<Settings>,
+    pub settings_dirty_at: Option<Instant>,
+    pub config_status: String,
+    pub config_status_error: bool,
+    pub config_status_until: Option<Instant>,
+
+    pub composer_side: ComposerState,
+    pub composer_full: ComposerState,
+    pub canceled_seen: HashMap<String, Instant>,
+    pub queue_error: Option<String>,
+
+    // Editor / palette (the 3D picking + editing itself is ported in stage 2).
+    pub editor_tool: Option<EditMode>,
+    pub editor_status: String,
+    pub palette_query: String,
+    pub palette_category: String,
+    pub atlas: Option<LoadedAtlas>,
+    pub atlas_loading: bool,
+    pub atlas_failed: Option<String>,
+    pub atlas_rx: Option<Receiver<Result<baritone_orchestrator_core::texture_atlas::TextureAtlas, String>>>,
+    pub palette_blocks: Vec<String>,
+    pub palette_icons: HashMap<String, Option<egui::TextureHandle>>,
+    pub skin_texture: Option<(String, egui::TextureHandle)>,
+
+    pub launch: LaunchUi,
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>, core: AppCore) -> Self {
+        theme::install(&cc.egui_ctx);
+        let settings = Some(core.settings_get());
+        let now = Instant::now();
+        let mut app = Self {
+            core: Arc::new(core),
+            view: ViewMode::Viewer,
+            next_state_at: now,
+            next_pose_at: now,
+            status: ConnectionStatus::default(),
+            world: WorldSummary {
+                chunks_explored: 0,
+                chunks_total_estimate: 0,
+                bot_pos: None,
+                last_bot_pos: None,
+            },
+            queue: Vec::new(),
+            totals: Vec::new(),
+            vitals: None,
+            skin: None,
+            mobs: None,
+            world_time: None,
+            game_status: GameStatus::default(),
+            last_bot_pose: None,
+            settings,
+            settings_dirty_at: None,
+            config_status: String::new(),
+            config_status_error: false,
+            config_status_until: None,
+            composer_side: ComposerState::default(),
+            composer_full: ComposerState::default(),
+            canceled_seen: HashMap::new(),
+            queue_error: None,
+            editor_tool: None,
+            editor_status: String::new(),
+            palette_query: String::new(),
+            palette_category: "all".to_string(),
+            atlas: None,
+            atlas_loading: false,
+            atlas_failed: None,
+            atlas_rx: None,
+            palette_blocks: Vec::new(),
+            palette_icons: HashMap::new(),
+            skin_texture: None,
+            launch: LaunchUi::default(),
+        };
+        app.editor_status = "Escolha uma ferramenta e clique no bloco: com Selecionar, clique nos dois cantos (ou arraste de um para o outro) para marcar a região. Com a ferramenta ativa, o esquerdo edita — direito orbita e meio move a câmera.".to_string();
+        app.refresh_state();
+        app.refresh_pose();
+        app
+    }
+
+    pub fn state_interval(&self) -> Duration {
+        Duration::from_millis(
+            self.settings
+                .as_ref()
+                .map(|s| s.state_interval_ms as u64)
+                .unwrap_or(1000),
+        )
+    }
+
+    pub fn pose_interval(&self) -> Duration {
+        Duration::from_millis(
+            self.settings
+                .as_ref()
+                .map(|s| s.pose_interval_ms as u64)
+                .unwrap_or(250),
+        )
+    }
+
+    pub fn set_view(&mut self, view: ViewMode) {
+        if self.view == view {
+            return;
+        }
+        self.view = view;
+        if view == ViewMode::Jogar {
+            self.refresh_launch();
+        }
+    }
+
+    pub fn refresh_state(&mut self) {
+        self.next_state_at = Instant::now() + self.state_interval();
+        self.status = self.core.connection_status();
+        self.world = self.core.world_summary();
+        self.queue = self.core.queue_snapshot();
+        self.totals = self.core.storage_totals();
+        self.vitals = self.core.vitals_snapshot();
+        self.skin = self.core.player_skin();
+        self.mobs = self.core.nearby_mobs();
+        self.world_time = self.core.world_time();
+        self.game_status = self.core.minecraft_game_status();
+        self.maybe_start_atlas_load();
+    }
+
+    pub fn sync_textures(&mut self, ctx: &egui::Context) {
+        if let Some(skin) = self.skin.clone() {
+            let needs = self
+                .skin_texture
+                .as_ref()
+                .map(|(url, _)| *url != skin.image_data_url)
+                .unwrap_or(true);
+            if needs {
+                if let Ok(img) = palette::decode_data_url_png(&skin.image_data_url) {
+                    let handle = ctx.load_texture(
+                        "player_skin",
+                        palette::color_image_from_rgba(&img),
+                        egui::TextureOptions::NEAREST,
+                    );
+                    self.skin_texture = Some((skin.image_data_url.clone(), handle));
+                }
+            }
+        }
+    }
+
+    pub fn maybe_start_atlas_load(&mut self) {
+        if self.atlas.is_some() || self.atlas_loading || self.atlas_failed.is_some() || self.atlas_rx.is_some() {
+            return;
+        }
+        if self.core.mc_version().is_none() {
+            return;
+        }
+        let core = self.core.clone();
+        let (tx, rx) = mpsc::channel();
+        self.atlas_rx = Some(rx);
+        self.atlas_loading = true;
+        std::thread::spawn(move || {
+            let result = core.get_texture_atlas();
+            let _ = tx.send(result);
+        });
+    }
+
+    pub fn poll_assets(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &self.atlas_rx {
+            match rx.try_recv() {
+                Ok(Ok(atlas)) => {
+                    self.atlas_rx = None;
+                    self.atlas_loading = false;
+                    match LoadedAtlas::load(ctx, atlas) {
+                        Ok(loaded) => {
+                            self.palette_blocks = palette::editable_blocks(&loaded.textures);
+                            self.atlas = Some(loaded);
+                            self.palette_icons.clear();
+                        }
+                        Err(err) => {
+                            eprintln!("[atlas] falha ao decodificar o atlas: {err}");
+                            self.atlas_failed = Some(err);
+                        }
+                    }
+                }
+                Ok(Err(err)) => {
+                    self.atlas_rx = None;
+                    self.atlas_loading = false;
+                    eprintln!("[atlas] falha ao carregar o atlas: {err}");
+                    self.atlas_failed = Some(err);
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.atlas_rx = None;
+                    self.atlas_loading = false;
+                    self.atlas_failed = Some("falha desconhecida ao carregar o atlas".to_string());
+                }
+            }
+        }
+        self.sync_textures(ctx);
+        if let Some(until) = self.config_status_until {
+            if Instant::now() >= until {
+                self.config_status.clear();
+                self.config_status_until = None;
+            }
+        }
+    }
+
+    pub fn refresh_pose(&mut self) {
+        let now = Instant::now();
+        self.next_pose_at = now + self.pose_interval();
+        self.last_bot_pose = self.core.bot_pose();
+        if let Some(until) = self.config_status_until {
+            if Instant::now() >= until {
+                self.config_status.clear();
+                self.config_status_until = None;
+            }
+        }
+    }
+
+    pub fn tick(&mut self, ctx: &egui::Context) {
+        self.poll_assets(ctx);
+        let now = Instant::now();
+        if now >= self.next_state_at {
+            self.refresh_state();
+        }
+        if now >= self.next_pose_at {
+            self.refresh_pose();
+        }
+        if let Some(dirty_at) = self.settings_dirty_at {
+            if now.duration_since(dirty_at) >= Duration::from_millis(300) {
+                self.settings_dirty_at = None;
+                self.persist_settings();
+            }
+        }
+        let wake = self
+            .next_state_at
+            .min(self.next_pose_at)
+            .saturating_duration_since(Instant::now());
+        ctx.request_repaint_after(wake.min(Duration::from_millis(250)));
+    }
+
+    pub fn schedule_settings_save(&mut self) {
+        self.settings_dirty_at = Some(Instant::now());
+    }
+
+    pub fn apply_settings(&mut self, effective: Settings) {
+        let intervals_changed = self
+            .settings
+            .as_ref()
+            .map(|old| {
+                old.state_interval_ms != effective.state_interval_ms
+                    || old.pose_interval_ms != effective.pose_interval_ms
+            })
+            .unwrap_or(true);
+        self.settings = Some(effective);
+        if intervals_changed {
+            let now = Instant::now();
+            self.next_state_at = now + self.state_interval();
+            self.next_pose_at = now + self.pose_interval();
+        }
+    }
+
+    pub fn persist_settings(&mut self) {
+        let Some(payload) = self.settings.clone() else {
+            return;
+        };
+        match self.core.settings_set(payload.clone()) {
+            Ok(effective) => {
+                // A newer local edit wins over the response of an old write.
+                if self.settings.as_ref() == Some(&payload) {
+                    self.apply_settings(effective);
+                }
+                self.set_config_status("preferências salvas", false);
+            }
+            Err(err) => {
+                eprintln!("[config] salvar falhou: {err}");
+                self.set_config_status(
+                    "não consegui salvar as preferências — veja o log do app",
+                    true,
+                );
+                if let Some(reloaded) = self.reload_settings_quiet() {
+                    self.apply_settings(reloaded);
+                }
+            }
+        }
+    }
+
+    pub fn set_config_status(&mut self, message: &str, error: bool) {
+        self.config_status = message.to_string();
+        self.config_status_error = error;
+        self.config_status_until = if error {
+            None
+        } else {
+            Some(Instant::now() + Duration::from_millis(2500))
+        };
+    }
+
+    pub fn reload_settings_quiet(&mut self) -> Option<Settings> {
+        let loaded = self.core.settings_get();
+        Some(loaded)
+    }
+
+    pub fn reload_settings(&mut self) {
+        let loaded = self.core.settings_get();
+        self.apply_settings(loaded);
+        self.config_status.clear();
+        self.config_status_until = None;
+    }
+
+    pub fn reset_settings(&mut self) {
+        match self.core.settings_reset() {
+            Ok(effective) => {
+                self.apply_settings(effective);
+                self.set_config_status("padrões restaurados", false);
+            }
+            Err(err) => {
+                eprintln!("[config] restaurar falhou: {err}");
+                self.set_config_status(
+                    "não consegui restaurar os padrões — veja o log do app",
+                    true,
+                );
+            }
+        }
+    }
+
+    /* ---------- queue ---------- */
+
+    pub fn push_queue(
+        &mut self,
+        kind: InstructionKind,
+        target: Option<InstructionTarget>,
+        explore: Option<ExploreParams>,
+    ) {
+        match self.core.queue_push(kind, target, explore) {
+            Ok(queue) => {
+                self.queue = queue;
+                self.queue_error = None;
+            }
+            Err(err) => {
+                eprintln!("[fila] enfileirar falhou: {err}");
+                self.queue_error = Some(err);
+            }
+        }
+    }
+
+    pub fn cancel_queue(&mut self, id: &str) {
+        let queue = self.core.queue_cancel(id);
+        let now = Instant::now();
+        if let Some(item) = queue.iter().find(|item| item.id == id) {
+            if item.status == baritone_orchestrator_core::instructions::InstructionStatus::Canceled {
+                self.canceled_seen.insert(id.to_string(), now);
+            }
+        }
+        self.queue = queue;
+        // Prune old lingering-canceled bookkeeping.
+        self.canceled_seen.retain(|id, seen| {
+            now.duration_since(*seen) < Duration::from_millis(4000)
+                && self.queue.iter().any(|item| &item.id == id)
+        });
+    }
+
+    pub fn visible_queue(&mut self) -> Vec<Instruction> {
+        let now = Instant::now();
+        let mut visible = Vec::new();
+        for item in &self.queue {
+            if item.status != baritone_orchestrator_core::instructions::InstructionStatus::Canceled {
+                visible.push(item.clone());
+                continue;
+            }
+            let seen_at = *self.canceled_seen.entry(item.id.clone()).or_insert(now);
+            if now.duration_since(seen_at) < Duration::from_millis(4000) {
+                visible.push(item.clone());
+            }
+        }
+        visible
+    }
+
+    pub fn explore_params(composer: &ComposerState) -> Option<ExploreParams> {
+        match composer.style {
+            StyleChoice::Auto => None,
+            style => {
+                let radius = composer
+                    .radius
+                    .trim()
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .map(|v| v.round() as u32)
+                    .unwrap_or(256)
+                    .clamp(16, 5000);
+                Some(ExploreParams {
+                    radius,
+                    style: match style {
+                        StyleChoice::Zigzag => ExploreStyle::Zigzag,
+                        _ => ExploreStyle::Circles,
+                    },
+                })
+            }
+        }
+    }
+
+    /* ---------- "Jogar" tab ---------- */
+
+    pub fn set_launch_status(&mut self, message: impl Into<String>, error: bool) {
+        self.launch.status = message.into();
+        self.launch.status_error = error;
+    }
+
+    pub fn default_instance_id(&self) -> Option<String> {
+        if self.launch.instances.is_empty() {
+            return None;
+        }
+        self.launch
+            .instances
+            .iter()
+            .find(|inst| inst.name.to_lowercase().contains("baritone"))
+            .or_else(|| self.launch.instances.first())
+            .map(|inst| inst.id.clone())
+    }
+
+    pub fn refresh_launch_worlds(&mut self) {
+        let Some(instance_id) = self.launch.instance_id.clone() else {
+            self.launch.worlds.clear();
+            return;
+        };
+        match self.core.minecraft_worlds(&instance_id) {
+            Ok(worlds) => self.launch.worlds = worlds,
+            Err(err) => {
+                eprintln!("[jogar] listar mundos falhou: {err}");
+                self.launch.worlds.clear();
+                self.set_launch_status(err, true);
+            }
+        }
+    }
+
+    pub fn refresh_launch(&mut self) {
+        if self.launch.loading {
+            return;
+        }
+        self.launch.loading = true;
+        let setup = self.core.minecraft_setup();
+        let instances = if setup.root.is_some() {
+            match self.core.minecraft_instances() {
+                Ok(instances) => instances,
+                Err(err) => {
+                    eprintln!("[jogar] listar instâncias falhou: {err}");
+                    self.set_launch_status(err, true);
+                    Vec::new()
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        let instance_valid = self
+            .launch
+            .instance_id
+            .as_ref()
+            .map(|id| instances.iter().any(|inst| &inst.id == id))
+            .unwrap_or(false);
+        self.launch.setup = Some(setup.clone());
+        self.launch.instances = instances;
+        if !instance_valid {
+            self.launch.instance_id = self.default_instance_id();
+        }
+        self.launch.loaded = true;
+        self.refresh_launch_worlds();
+        if setup.problem.is_some() {
+            self.set_launch_status("Jogar indisponível", false);
+        } else if !self.launch.status_error {
+            self.launch.status.clear();
+        }
+        self.launch.loading = false;
+    }
+
+    pub fn launch_ready(&self) -> bool {
+        self.launch.setup.as_ref().and_then(|s| s.root.as_ref()).is_some()
+            && self.launch.instance_id.is_some()
+    }
+
+    pub fn launch_game(&mut self, world_id: Option<String>) {
+        let Some(instance_id) = self.launch.instance_id.clone() else {
+            return;
+        };
+        self.set_launch_status("abrindo o Minecraft…", false);
+        match self.core.minecraft_launch(&instance_id, world_id.as_deref()) {
+            Ok(outcome) => {
+                let world = outcome
+                    .world
+                    .map(|w| format!(" no mundo \"{w}\""))
+                    .unwrap_or_default();
+                self.set_launch_status(
+                    format!(
+                        "Minecraft aberto (pid {}){} — o addon conecta sozinho.",
+                        outcome.pid, world
+                    ),
+                    false,
+                );
+                self.game_status = GameStatus {
+                    running: true,
+                    pid: Some(outcome.pid),
+                    exit_code: None,
+                };
+                self.refresh_state();
+            }
+            Err(err) => {
+                eprintln!("[jogar] abrir falhou: {err}");
+                self.set_launch_status(err, true);
+            }
+        }
+    }
+
+    pub fn preview_launch(&mut self) {
+        let Some(instance_id) = self.launch.instance_id.clone() else {
+            return;
+        };
+        match self.core.minecraft_launch_preview(&instance_id, None) {
+            Ok(preview) => self.launch.preview = Some(preview),
+            Err(err) => {
+                eprintln!("[jogar] prévia falhou: {err}");
+                self.set_launch_status(err, true);
+            }
+        }
+    }
+
+    pub fn format_world_date(&self, ms: u64) -> String {
+        use chrono::TimeZone;
+        if ms == 0 {
+            return "data desconhecida".to_string();
+        }
+        let secs = (ms / 1000) as i64;
+        let nanos = ((ms % 1000) * 1_000_000) as u32;
+        match chrono::Local.timestamp_opt(secs, nanos) {
+            chrono::LocalResult::Single(dt) => dt.format("%d/%m/%Y %H:%M").to_string(),
+            _ => "data desconhecida".to_string(),
+        }
+    }
+
+    pub fn draw_frame(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.tick(ctx);
+        crate::views::draw(self, ctx);
+    }
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.draw_frame(ctx, frame);
+    }
+}

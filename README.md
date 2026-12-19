@@ -1,8 +1,9 @@
 # Baritone Orchestrator
 
-App desktop (Rust/Tauri) que transforma o [Baritone](https://github.com/cabaletta/baritone) — mod
-de pathfinding do Minecraft — de uma ferramenta controlada por comando de chat em um sistema
-orquestrado externamente, com:
+App desktop escrito **100% em Rust** (workspace Cargo: `crates/core` + `crates/app`, janela nativa
+`egui`/`eframe` + `wgpu`; sem Tauri, Node/npm/Vite, WebView ou JavaScript) que transforma o
+[Baritone](https://github.com/cabaletta/baritone) — mod de pathfinding do Minecraft — de uma
+ferramenta controlada por comando de chat em um sistema orquestrado externamente, com:
 
 - **Visualização própria** do mundo que o bot já explorou, renderizada fora do jogo
 - **Fila de instruções** que o bot executa em sequência/prioridade (explorar, minerar, construir,
@@ -15,32 +16,34 @@ quê, quando e em que ordem. Ver [`docs/SPEC.md`](docs/SPEC.md) para a especific
 arquitetura e [`docs/CHANGELOG.md`](docs/CHANGELOG.md) para o histórico de mudanças; o índice da
 documentação (com as referências externas oficiais) está em [`docs/README.md`](docs/README.md).
 
-> **Status: ponta a ponta funcionando, escopo mínimo.** A shell do app, os modelos de dados Rust, a
-> identidade visual, a ponte real com o Baritone (addon Java em NeoForge → socket local → app, nos
-> dois sentidos), um **viewer 3D de verdade** (Three.js/WebGL, câmera orbitável, voxels reais dos
-> chunks explorados, o **jogador com o modelo e a skin reais do jogo** em coordenadas reais e os
-> **mobs ao redor identificados** por nome/categoria/distância/vida), a **fila executando
-> `travel_to`/`explore` de verdade** (com status e progresso vindos do addon), uma **aba Config** com
-> preferências reais salvas em disco e a **aba Jogar**, que abre o Minecraft direto (instância do
-> CurseForge, sessão offline) com seleção de mundo, estão implementados e testados manualmente. Baús e
-> instruções de `#build`/`#mine`/craft ainda não existem — ver "O que falta" abaixo.
+> **Status: app 100% Rust — etapa 1 (shell + backend + views 2D reais).** O novo app nativo já
+> compila e roda só com Cargo (`cargo run -p baritone-orchestrator`): shell/rail, HUD de vitais,
+> painel de mobs, fila executando `travel_to`/`explore` de verdade, armazém, Config persistida, aba
+> Jogar (CurseForge/Java/instâncias/mundos/abrir/prévia) e a paleta com os ícones reais do atlas do
+> client jar local. O canvas 3D do viewer e o editor de schematic (ghosts/picking) mostram um aviso
+> honesto de migração nesta etapa; o renderizador `wgpu` entra na etapa seguinte. O frontend
+> TypeScript/Vite/Three.js e a casca Tauri antigos continuam no repositório **só como referência**
+> dessa portagem e serão removidos no fim — o app novo não depende de `npm`/`node`. Ver "O que
+> falta" abaixo.
 
 ## Arquitetura
 
 ```
 Minecraft (Baritone, mod já pronto)
         ↓ consumido via IBaritone
-Addon Java (mod-addon/ — NeoForge, real)                    App Rust/Tauri (este repositório)
-├─ chama baritone.api (pathing, build, explore)             ├─ WorldCache (src-tauri/src/world_cache.rs)
-├─ implementa processos próprios (Survival, etc.)           ├─ StorageIndex (src-tauri/src/storage_index.rs)
-├─ escuta eventos de chunk/bloco/baú                   ←──→ ├─ Fila de instruções (src-tauri/src/instructions.rs)
-├─ executa instruções recebidas                             ├─ Itens/blocos/receitas (src-tauri/src/items.rs)
-└─ reporta posição/progresso/vitais ────────────┐            └─ Vitais/ameaças (src-tauri/src/vitals.rs)
+Addon Java (mod-addon/ — NeoForge, real)                    App Rust nativo (crates/core + crates/app)
+├─ chama baritone.api (pathing, build, explore)             ├─ WorldCache (crates/core/src/world_cache.rs)
+├─ implementa processos próprios (Survival, etc.)           ├─ StorageIndex (crates/core/src/storage_index.rs)
+├─ escuta eventos de chunk/bloco/baú                   ←──→ ├─ Fila de instruções (crates/core/src/instructions.rs)
+├─ executa instruções recebidas                             ├─ Itens/blocos/receitas (crates/core/src/items.rs)
+└─ reporta posição/progresso/vitais ────────────┐            └─ Vitais/ameaças (crates/core/src/vitals.rs)
                                                  ↓
-                         socket TCP local 127.0.0.1:31173 (src-tauri/src/addon_socket.rs)
+                         socket TCP local 127.0.0.1:31173 (crates/core/src/addon_socket.rs)
                          manda vitais, posição + rotação, skin do jogador, mobs ao redor e o chunk
                          em voxels; recebe instruções/cancelamento — baú ainda não trafega
 ```
+O frontend nativo fica em `crates/app/src/` (`app.rs`, `views.rs`, `theme.rs`, `palette.rs`); o
+renderizador 3D wgpu ainda está em portagem.
 
 ## Identidade visual
 
@@ -60,16 +63,17 @@ Tipografia: **IBM Plex Sans** (UI) + **IBM Plex Mono** (dados/coordenadas).
 ## Rodando localmente
 
 ```bash
-npm install
-npm run app      # = tauri dev — app completo com hot reload (RECOMENDADO)
-npm run dev      # só o frontend Vite, em http://localhost:1420
-npm run build    # tsc --noEmit + vite build
+cargo run -p baritone-orchestrator   # app nativo completo (Rust puro, sem npm/node)
+cargo check --workspace
+cargo test --workspace               # testes do core (inclui atlas: pula se não houver jar local)
 ```
 
-Checagem só do backend Rust:
+O frontend TypeScript/Tauri antigo (legado, só como referência até a portagem do viewer 3D):
 
 ```bash
-cd src-tauri && cargo check
+npm install
+npm run app      # = tauri dev (legado)
+npm run build    # tsc --noEmit + vite build (legado)
 ```
 
 No Linux, se o ícone não aparecer na barra de tarefas em modo dev, rode
@@ -77,6 +81,11 @@ No Linux, se o ícone não aparecer na barra de tarefas em modo dev, rode
 
 ## O que falta (honesto, sem maquiar)
 
+- **Portagem do viewer 3D e do editor para `wgpu` (etapa 2)** — o app novo é 100% Rust, mas o
+  canvas 3D ainda mostra um aviso de migração: faltam o renderizador wgpu dos chunks (voxels, luz,
+  tints de bioma, modelos de bloco, céu/dia-noite/nuvens, jogador/skin e mobs) e o editor
+  (picking DDA, regiões, ghosts âmbar, diff → fila). O código Three.js/WebGL em `src/` fica como
+  referência até essa etapa e é removido junto com `src-tauri/`/`package.json` no fim.
 - **Baús e instruções além de `travel_to`/`explore`** — o addon já manda o chunk inteiro
   (`chunk_voxels`) e a fila já executa de verdade pelo canal reverso (o app manda `instruction`/
   `cancel` e recebe `instruction_status` com status e progresso); `StorageIndex` continua vazio (sem
@@ -123,14 +132,14 @@ No Linux, se o ícone não aparecer na barra de tarefas em modo dev, rode
 
 ## Estrutura do repositório
 
-- `src/` — frontend: `main.ts` (toda a lógica de UI, sem framework) + `viewer3d.ts` (o renderer 3D,
-  Three.js/WebGL) + `styles.css`.
-- `src-tauri/` — backend Rust/Tauri, incluindo `addon_socket.rs` (servidor TCP que fala com o addon),
-  `texture_atlas.rs` (extrai texturas do client jar local, nunca baixa/empacota nada),
-  `world_store.rs` (log de chunks do mundo explorado + metadados em disco), `settings.rs`
-  (preferências da aba Config, em `settings.json` no diretório de dados do app) e
-  `minecraft_launch.rs` (aba Jogar: monta a linha de comando do jogo a partir da instalação do
-  CurseForge que já existe, sem baixar nada).
+- `crates/core/src/` — backend Rust puro executado direto pela UI (sem IPC): `lib.rs` (`AppCore` +
+  tarefas de fundo), `world_cache.rs`, `world_store.rs`, `addon_socket.rs`, `instructions.rs`,
+  `schematic.rs`, `settings.rs`, `texture_atlas.rs`, `block_models.rs`, `minecraft_launch.rs`...
+- `crates/app/src/` — frontend nativo Rust (`egui`/`eframe` + `wgpu`): `main.rs`, `app.rs`
+  (polling/estado), `views.rs` (rail + seis views), `theme.rs` (tokens visuais), `palette.rs`
+  (atlas + ícones da paleta).
+- `src/` e `src-tauri/` — frontend TypeScript/Three.js e casca Tauri **legados**, mantidos só como
+  referência para a portagem do renderizador 3D até a limpeza final (não adicione features aqui).
 - `mod-addon/` — addon Java real (NeoForge), ver [`mod-addon/README.md`](mod-addon/README.md).
 - `docs/README.md` — índice da documentação, incluindo as referências externas oficiais.
 - `docs/PROTOCOL.md` — socket app ↔ addon: mensagens e formato binário do `chunk_voxels`.

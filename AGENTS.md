@@ -5,85 +5,94 @@
 
 ## 1. What it is
 
-A desktop app (Tauri 2, Rust backend + TypeScript frontend) that orchestrates a **Baritone**
-(Minecraft pathfinding mod) bot from outside the game: its own world viewer, an instruction queue,
-a WorldEdit-style schematic editor, and a chest/storage index. Full product spec in
+A desktop app written **100% in Rust** (Cargo workspace: `crates/core` + `crates/app`, egui/eframe +
+wgpu; no Tauri, no Node/npm/Vite, no WebView/JS) that orchestrates a **Baritone** (Minecraft
+pathfinding mod) bot from outside the game: its own world viewer, an instruction queue, a
+WorldEdit-style schematic editor, and a chest/storage index. Full product spec in
 [`docs/SPEC.md`](docs/SPEC.md).
 
-> Status: **minimal end-to-end slice working**. Identifier: `dev.baritone.orchestrator`. The UI shell,
-> visual identity, Rust domain models, the Java addon (real NeoForge project), and the local socket
-> between them are implemented and manually tested — the addon streams real player vitals from an
-> actual Baritone-controlled game into the app's HUD, streams each loaded chunk's real blocks for the
-> 3D viewer, and executes queued `travel_to`/`explore` instructions through Baritone. Chest data and
-> `minecraft-data` ingestion do not exist yet. See "Known gaps" in `README.md` before claiming
-> something works.
+> Status: **pure-Rust app shell + backend working (stage 1)**. Identifier: `dev.baritone.orchestrator`.
+> `crates/core` holds the real domain logic (world cache/log, addon socket, queue, schematic diff,
+> settings, Minecraft asset extraction) with no Tauri dependency; `crates/app` is the native
+> egui/eframe + wgpu UI (real HUD, Fila, Armazém, Config, Jogar, palette/atlas). The 3D viewer and
+> schematic editor canvas are being ported to wgpu in the next stage — the old TypeScript/Three.js
+> frontend and Tauri shell (`src/`, `src-tauri/`, `index.html`, `package.json`) are legacy reference
+> for that port and are deleted once parity is reached. Chest data and `minecraft-data` ingestion do
+> not exist yet. See "Known gaps" in `README.md` before claiming something works.
 
 ## 2. Where you are
 
 At the repository root — the app directory. It contains:
 
-- `src/` — frontend: `main.ts` (all UI logic, no framework) + `styles.css`.
-- `src-tauri/` — Rust/Tauri backend, single crate (`src/lib.rs` + one module per domain concept:
-  `world_cache.rs`, `storage_index.rs`, `items.rs`, `vitals.rs`, `time_estimate.rs`,
-  `instructions.rs`, `addon_socket.rs`, `settings.rs`, `minecraft_launch.rs`).
-- `index.html` — the entire UI markup (titlebar, rail, the six views: viewer/editor/fila/armazém/config/jogar).
+- `Cargo.toml` — workspace root (`crates/core`, `crates/app`; `src-tauri` excluded while legacy).
+- `crates/core/src/` — pure-Rust domain core: `lib.rs` (`AppCore`/`AppState` + background tasks) +
+  one module per domain concept (`world_cache.rs`, `world_store.rs`, `addon_socket.rs`,
+  `instructions.rs`, `schematic.rs`, `settings.rs`, `storage_index.rs`, `items.rs`, `vitals.rs`,
+  `time_estimate.rs`, `mobs.rs`, `player_skin.rs`, `texture_atlas.rs`, `block_models.rs`,
+  `minecraft_launch.rs`). No Tauri/IPC types; tests live here.
+- `crates/app/src/` — native egui/eframe frontend: `main.rs` (window/run), `app.rs` (polling,
+  snapshots, settings debounce, asset loading, launch state), `theme.rs` (visual tokens),
+  `views.rs` (titlebar/rail + six views), `palette.rs` (atlas decode + block palette). The wgpu 3D
+  viewer/editor renderer is the next porting stage.
+- `src/`, `src-tauri/`, `index.html`, `package.json` — **legacy** Tauri 2 + TypeScript/Vite +
+  Three.js frontend and backend kept as reference until viewer/editor parity, then removed. Don't
+  add features there; port them to `crates/` instead.
 - `mod-addon/` — **real NeoForge project** (from the official MDK), bridges Baritone to the socket
   above. See its `README.md` for what's implemented vs. still missing.
 - `docs/SPEC.md` — the full product/architecture spec. Treat it as the source of truth for behavior
   that isn't implemented yet; don't re-derive decisions it already made.
 - `docs/CHANGELOG.md` — user-facing history.
 
-There is no component framework and no bundled state library: `main.ts` renders views by toggling
-`.active` on `<section class="view">` elements and re-rendering `innerHTML` strings for lists.
+The egui UI is immediate-mode: `views::draw(app, ctx)` lays out titlebar, left rail and the active
+view from `ViewMode` every frame; no DOM, HTML, CSS or JS is involved.
 
 ## 3. Stack
 
-- **Frontend:** TypeScript (strict) · Vite 8 · vanilla DOM, no UI framework · Three.js for the 3D
-  viewer only (`src/viewer3d.ts` + `src/player_model.ts`) — a graphics library, not an app framework;
-  everything else stays plain DOM/innerHTML.
-- **Backend:** Rust (edition 2021) · Tauri 2 · `serde`/`serde_json` · `tauri-plugin-opener` ·
-  `tauri-plugin-dialog` · `tokio` (powers `addon_socket.rs`, the local TCP server the Java addon
+- **App (new):** Rust (edition 2021) · Cargo workspace (`crates/core`, `crates/app`) ·
+  `eframe`/`egui` 0.31 + `egui-wgpu`/`wgpu` 24 (native window + GPU rendering, no WebView) ·
+  `serde`/`serde_json` · `tokio` (powers `addon_socket.rs`, the local TCP server the Java addon
   connects to) · `flate2` (zlib payloads: `chunk_voxels` and the persisted `world.log`) ·
-  `image`/`zip`/`base64` (read-only jar/texture extraction in `texture_atlas.rs`, see rule 9 below).
-- **Styling:** one `src/styles.css`, plain CSS custom properties under `:root` — the fixed dark
-  identity from `docs/SPEC.md` ("Identidade visual"), not a multi-theme system.
+  `image`/`zip`/`base64` (read-only jar/texture extraction in `texture_atlas.rs`, see rule 10 below).
+- **Styling:** `crates/app/src/theme.rs` holds the fixed dark tokens from `docs/SPEC.md`
+  ("Identidade visual") — bg base `#0a0c0f`, panels `#101317`/`#14181d`, borders `#1f242b`/`#262c34`,
+  text `#e7eaee`/`#9aa2ad`/`#7c8592`, amber `#f2b155`, teal `#5eead4`, success `#4ade80`, danger
+  `#f2555f`. Don't add colors without updating the spec table first.
+- **Legacy (to be removed after viewer/editor port):** TypeScript · Vite 8 · Three.js/WebGL ·
+  Tauri 2 + its plugins in `src/`/`src-tauri/`.
 - **Addon:** Java 25 · NeoForge (ModDevGradle) · `mod-addon/`, a normal Gradle project you build with
-  `./gradlew` from inside that directory — it is not part of the npm/cargo build.
+  `./gradlew` from inside that directory — it is not part of the Cargo build (it must stay Java to
+  load inside Minecraft next to Baritone).
 
-## 4. Commands (from `package.json`)
+## 4. Commands (pure-Rust app — no Node/npm required)
 
 ```bash
-npm install
-npm run app      # = tauri dev — full app with hot reload (RECOMMENDED WAY)
-npm run dev      # Vite frontend only, at http://localhost:1420
-npm run build    # tsc --noEmit + vite build — must pass before considering a change done
+cargo run -p baritone-orchestrator   # builds and runs the full native app (egui + wgpu)
+cargo check --workspace              # type-check core + app
+cargo test --workspace               # core tests: world_cache, world_store, settings, schematic, socket, minecraft_launch, texture_atlas (skips if no local jar)
+cargo build -p baritone-orchestrator # release/debug binary target/debug/baritone-orchestrator(.exe)
 ```
 
-Rust-only check without a full Tauri build:
+Legacy Tauri/TypeScript shell (only while the 3D viewer/editor port is unfinished; do not extend it):
 
 ```bash
-cd src-tauri && cargo check
-```
-
-Rust unit/integration tests:
-
-```bash
-cd src-tauri && cargo test   # world_cache (payload round-trip) + texture_atlas (skips if no local jar)
+npm run build    # tsc --noEmit + vite build of the legacy frontend
+cd src-tauri && cargo test   # legacy backend copy, untouched during the migration
 ```
 
 ## 5. Non-negotiable rules
 
-1. **No fabricated data in shipped UI.** Every Tauri command in `src-tauri/src/lib.rs` returns real
-   state — `connection_status`/`vitals_snapshot` reflect the addon's actual socket messages when
-   connected, `queue_snapshot` reflects the real instruction queue (`queue_push`/`queue_cancel` +
-   `instruction_status` from the addon), and `storage_totals` still returns an empty vector because
-   nothing populates it yet. If you're tempted to hardcode a sample queue or chest so the UI "looks
-   alive," don't — render the honest empty state instead (see `renderQueueInto`/`renderStorage` in
-   `src/main.ts` for the pattern) and say in your reply that the feature has no backend yet.
-2. **Never hardcode colors in CSS/inline styles.** Use the custom properties in `:root` in
-   `src/styles.css` (`--bg-*`, `--amber`, `--teal`, `--success`, `--text-*`, `--border*`). They are the
-   literal tokens from `docs/SPEC.md`'s "Identidade visual" table — don't introduce new colors without
-   updating that section first.
+1. **No fabricated data in shipped UI.** Every `AppCore` method in `crates/core/src/lib.rs`
+   returns real state — `connection_status`/`vitals_snapshot` reflect the addon's actual socket
+   messages when connected, `queue_snapshot` reflects the real instruction queue
+   (`queue_push`/`queue_cancel` + `instruction_status` from the addon), and `storage_totals` still
+   returns an empty vector because nothing populates it yet. If you're tempted to hardcode a sample
+   queue, chest or terrain so the UI "looks alive," don't — render the honest empty state instead
+   (see `visible_queue`/`draw_storage_footer`/`viewer_canvas` in `crates/app/src/views.rs`) and say
+   in your reply that the feature has no backend yet.
+2. **Never hardcode colors in CSS/inline styles.** In the Rust app use the tokens in
+   `crates/app/src/theme.rs` (`BG_*`, `TEXT*`, `AMBER*`, `TEAL*`, `SUCCESS`, `DANGER`, `BORDER*`);
+   they mirror the `docs/SPEC.md` "Identidade visual" table and the legacy `src/styles.css` `:root`
+   custom properties. Don't introduce new colors without updating that section first.
 3. **Color has meaning, never decoration.** Âmbar = ação/planejado (ghost instructions, primary
    actions). Teal = estado atual/progresso (bot position, active queue item). Verde = concluído. Don't
    reach for a new accent color for something that already fits one of these.
@@ -92,9 +101,10 @@ cd src-tauri && cargo test   # world_cache (payload round-trip) + texture_atlas 
    (top of the file).
 5. **PT-BR is the UI language.** All user-facing strings (labels, empty states, error messages) are in
    Brazilian Portuguese. Code, comments, commit messages, and this file are in English.
-6. **New Rust commands** go under `mod commands` in `lib.rs` and must be added to both the
-   `tauri::generate_handler![...]` list inside `commands::register` — Tauri won't expose one without
-   the other.
+6. **New features go in the Rust crates.** Add domain methods to `AppCore` in
+   `crates/core/src/lib.rs` (they are called directly by the UI — there is no IPC command list
+   anymore); the legacy Tauri wrapper rule only applies to untouched `src-tauri/` code: don't extend
+   it.
 7. **Commits follow the `scripts/agents` flow (section 9).** Commit on your task branch
    `agent/<agent>/<slug>`; `scripts/agents finish <slug>` is pre-authorized to merge into `main` and
    push `main` to `origin` after tests (finished work is expected to land on `origin/main`).
@@ -111,13 +121,42 @@ cd src-tauri && cargo test   # world_cache (payload round-trip) + texture_atlas 
     jar itself) anywhere in this repo.** Explicit user requirement — Mojang's license doesn't allow
     redistributing game files. `texture_atlas.rs` only reads the client jar the user already has
     installed locally (`~/.minecraft/versions/...`) and writes its derived atlas to the gitignored
-    `src-tauri/.cache/`. If you extend asset ingestion (models, sounds, `minecraft-data` itself),
-    follow the same pattern: read from what's already installed, cache outside git, never fetch from
+    `src-tauri/.cache/`. In the new pure-Rust workspace the cache lives in `crates/core/.cache/`
+    (gitignored). If you extend asset ingestion (models, sounds, `minecraft-data` itself), follow
+    the same pattern: read from what's already installed, cache outside git, never fetch from
     Mojang's CDN or vendor a copy into the repo.
 
 ## 6. Architecture at a glance
 
-**Frontend (`src/main.ts`)**
+### Pure-Rust app (current target)
+
+- **`crates/core` (`AppCore`)** — owns `Arc<AppState>` + private Tokio runtime. `AppCore::open()`
+  creates `<data_dir>/dev.baritone.orchestrator`, loads the persisted world (`world_store.rs` log +
+  `world.json`) and settings (`settings.json`), then spawns `addon_socket::listen` and the periodic
+  world-meta writer. Public methods mirror the old Tauri commands 1:1 (`connection_status`,
+  `world_summary`, `world_chunks`, `world_chunks_near`, `chunk_voxels`, `chunk_decoded`,
+  `queue_snapshot`, `queue_push`, `queue_cancel`, `schematic_apply`, `storage_totals`,
+  `vitals_snapshot`, `bot_pose`, `world_time`, `player_skin`, `nearby_mobs`, `get_texture_atlas`,
+  `get_entity_textures`, `get_block_models`, `settings_get/set/reset`, `minecraft_setup`,
+  `minecraft_instances`, `minecraft_worlds`, `minecraft_launch_preview`, `minecraft_launch`,
+  `minecraft_game_status`). `addon_socket` talks to the same `127.0.0.1:31173` JSON-lines protocol
+  (`docs/PROTOCOL.md`) and calls `dispatch_next_instruction`/`send_to_addon` directly.
+- **`crates/app` (`App`)** — eframe/egui native window. `App::tick` polls `AppCore` at
+  `settings.state_interval_ms` (default 1s) and `bot_pose`/`nearby_mobs` at `pose_interval_ms`
+  (default 250ms), defensively mirroring the old JS polling (don't reintroduce a one-shot call).
+  Config controls are disabled until settings load; edits schedule a 300ms debounce, `settings_set`
+  returns the effective clamped value and wins; state/pose interval changes reschedule timers.
+  Atlas loading happens on a background thread when `mc_version` is known; palette block names and
+  32×32 icons come from the real atlas. `views.rs` renders the six views with the visual tokens
+  (`theme.rs`). Viewer/editor 3D area currently renders an honest "migrating to wgpu" state; the
+  wgpu chunk/model/player/mob renderer and editor picking/ghosts are the next stage. Visibility
+  `pub(crate)` in core modules was widened to `pub` for the UI crate.
+- **Legacy reference (deleted after parity):** the old TypeScript/Three.js frontend lived in `src/`
+  and the Tauri wrapper in `src-tauri/`; they are not built by Cargo workspace and must not receive
+  new features. Their server-side algorithms (viewer3d.ts, player_model.ts, entity_models.ts,
+  block_models.ts) are the porting reference for the wgpu stage.
+
+**Legacy frontend (`src/main.ts`) — reference only**
 - View router: `setMode(name)` toggles `.view.active` / `.rail-btn.active`; views are `viewer`,
   `editor`, `fila`, `armazem`, `config`.
 - `refreshState()` polls the Tauri commands every `settings.state_interval_ms` (default 1s, matching
@@ -350,6 +389,12 @@ cd src-tauri && cargo test   # world_cache (payload round-trip) + texture_atlas 
 
 ## 7. Known gaps (be honest about these, don't paper over them)
 
+- **Stage 1 pure-Rust app: 3D viewer/editor not ported yet.** The egui shell, HUD, Fila, Armazém,
+  Config, Jogar, palette/atlas and real backend work natively (no Node/Tauri); the viewer/editor
+  canvas shows an honest migration notice until the wgpu renderer stage lands (chunks, textures,
+  block models, sky/day-night/clouds, player/mob models, picking, ghost edits). Legacy TS files and
+  `src-tauri` are still in the tree only as porting reference until then.
+
 - **No chest/inventory data.** `StorageIndex` stays empty — `chunk_voxels` carries terrain, but no
   block entities, and there's no `ContainerScreen` simulation to read chests (see `docs/SPEC.md`,
   "Índice de armazenamento").
@@ -422,8 +467,8 @@ cd src-tauri && cargo test   # world_cache (payload round-trip) + texture_atlas 
 ## 8. Language and comment rules
 
 - English is the default language for source code, comments, commit messages, and this file.
-- User-facing strings in the app itself (`index.html`, template literals rendered to the DOM, error
-  messages shown to the user) are in Brazilian Portuguese — see rule 5 above.
+- User-facing strings in the app itself (egui labels in `crates/app/src/views.rs`, rendered error
+  messages, legacy HTML/template literals) are in Brazilian Portuguese — see rule 5 above.
 - Keep comments concise; add them only to explain non-obvious behavior or point back to the relevant
   `docs/SPEC.md` section, not to restate what the code already says.
 
