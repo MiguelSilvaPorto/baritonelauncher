@@ -4,6 +4,7 @@
 
 use crate::app::{App, EditMode, StyleChoice, ViewMode};
 use crate::palette::{self, BlockFace};
+use crate::renderer::MobLabel;
 use crate::theme::*;
 use baritone_orchestrator_core::instructions::{
     Instruction, InstructionKind, InstructionStatus, InstructionTarget,
@@ -477,6 +478,13 @@ fn viewer_canvas(app: &mut App, ui: &mut Ui) {
         painter.galley(screen + egui::vec2(6.0, 2.0), galley, TEXT2);
     }
 
+    let mob_labels = app
+        .viewer
+        .as_ref()
+        .map(|viewer| viewer.mob_labels())
+        .unwrap_or_default();
+    draw_mob_labels(&painter, rect, &mob_labels);
+
     draw_mobs_panel(&painter, rect, app.mobs.as_ref());
     draw_progress_chip(&painter, rect, &app.status, &app.world);
     draw_hud(&painter, rect, app.vitals.as_ref());
@@ -488,6 +496,60 @@ fn ndc_to_screen(rect: Rect, ndc: glam::Vec2) -> Pos2 {
         rect.left() + (ndc.x * 0.5 + 0.5) * rect.width(),
         rect.top() + (-ndc.y * 0.5 + 0.5) * rect.height(),
     )
+}
+
+/// Projected labels above the mobs drawn by the viewer: name, distance and
+/// health (hostile mobs use the danger token on the name and border, like
+/// the mob panel). Anchor is the bottom-center of the label box.
+fn draw_mob_labels(painter: &egui::Painter, rect: Rect, labels: &[MobLabel]) {
+    for label in labels {
+        let anchor = ndc_to_screen(rect, label.ndc);
+        if !rect.expand(120.0).contains(anchor) {
+            continue;
+        }
+        let hostile = label.category == MobCategory::Hostile;
+        let name_color = if hostile { DANGER } else { TEXT2 };
+        let border = if hostile { DANGER } else { BORDER2 };
+        let name_galley =
+            painter.layout_no_wrap(label.name.clone(), FontId::new(10.0, FontFamily::Proportional), name_color);
+        let meta_galley =
+            painter.layout_no_wrap(label.meta.clone(), FontId::new(9.0, FontFamily::Proportional), TEXT3);
+        let name_size = name_galley.size();
+        let meta_size = meta_galley.size();
+        let pad_x = 6.0_f32;
+        let pad_y = 2.0_f32;
+        let gap = 1.0_f32;
+        let width = name_size.x.max(meta_size.x) + pad_x * 2.0;
+        let height = name_size.y + gap + meta_size.y + pad_y * 2.0;
+        let bg = Rect::from_min_max(
+            Pos2::new(anchor.x - width * 0.5, anchor.y - height),
+            Pos2::new(anchor.x + width * 0.5, anchor.y),
+        );
+        painter.rect_filled(
+            bg,
+            CornerRadius::same(4),
+            Color32::from_rgba_unmultiplied(10, 12, 15, 179),
+        );
+        painter.rect_stroke(
+            bg,
+            CornerRadius::same(4),
+            Stroke::new(1.0_f32, border),
+            StrokeKind::Inside,
+        );
+        painter.galley(
+            Pos2::new(bg.center().x - name_size.x * 0.5, bg.top() + pad_y),
+            name_galley,
+            name_color,
+        );
+        painter.galley(
+            Pos2::new(
+                bg.center().x - meta_size.x * 0.5,
+                bg.top() + pad_y + name_size.y + gap,
+            ),
+            meta_galley,
+            TEXT3,
+        );
+    }
 }
 
 fn pointer_ndc(rect: Rect, pos: Pos2) -> glam::Vec2 {
@@ -1461,6 +1523,12 @@ fn editor_canvas(app: &mut App, ui: &mut Ui) {
             Color32::WHITE,
         );
     }
+    let mob_labels = app
+        .viewer
+        .as_ref()
+        .map(|viewer| viewer.mob_labels())
+        .unwrap_or_default();
+    draw_mob_labels(&painter, rect, &mob_labels);
 }
 
 fn palette_panel(app: &mut App, ui: &mut Ui) {

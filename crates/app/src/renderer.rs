@@ -9,8 +9,12 @@ use crate::mesher::{
     self, BuiltChunk, ChunkData, MeshVertex, WorldView, BUCKET_LAVA_FLOW, BUCKET_LAVA_STILL,
     BUCKET_OPAQUE, BUCKET_WATER_FLOW, BUCKET_WATER_STILL, BUCKET_COUNT,
 };
+use crate::models::{
+    self, AnimState, ModelId, WalkCycle, COLOR_PLACEHOLDER,
+};
 use crate::palette::LoadedAtlas;
 use baritone_orchestrator_core::addon_socket::BotPose;
+use baritone_orchestrator_core::mobs::{MobCategory, NearbyMob};
 use baritone_orchestrator_core::schematic::BlockEdit;
 use baritone_orchestrator_core::texture_atlas::UvRect;
 use baritone_orchestrator_core::world_cache::{
@@ -41,6 +45,27 @@ const MOVE_BASE_SPEED: f32 = 24.0;
 const MOVE_REF_DISTANCE: f32 = 40.0;
 const MOVE_MAX_SPEED: f32 = 500.0;
 const BOT_CAMERA_HEIGHT: f32 = 1.0;
+
+const CLOUD_CELL_SIZE: f32 = 12.0;
+const CLOUD_THICKNESS: f32 = 4.0;
+const CLOUD_HEIGHT: f32 = 192.33;
+const CLOUD_ALPHA: f32 = 0.8;
+const CLOUD_FADE_ABOVE: f32 = 8.0;
+const CLOUD_ALPHA_CUTOFF: u8 = 10;
+const CLOUD_DRIFT_PER_SECOND: f32 = 0.6;
+const CLOUD_Z_OFFSET: f32 = 3.96;
+const CLOUD_TEXTURE_PX: u32 = 256;
+const CLOUD_SHADE_TOP: f32 = 1.0;
+const CLOUD_SHADE_BOTTOM: f32 = 0.7;
+const CLOUD_SHADE_NORTH_SOUTH: f32 = 0.8;
+const CLOUD_SHADE_EAST_WEST: f32 = 0.9;
+const CLOUD_PERIOD_BLOCKS: f32 = CLOUD_CELL_SIZE * CLOUD_TEXTURE_PX as f32;
+const CLOUD_NIGHT_COLOR: [f32; 3] = [0.1, 0.1, 0.15];
+const CLOUD_DAY_COLOR: [f32; 3] = [1.0, 1.0, 1.0];
+
+const MOB_FOLLOW_RATE: f32 = 10.0;
+const MOB_TELEPORT_DISTANCE: f32 = 16.0;
+const MOB_LABEL_GAP: f32 = 0.4;
 
 const COLOR_TEAL: u32 = 0x5eead4;
 const COLOR_AMBER: u32 = 0xf2b155;
@@ -79,6 +104,81 @@ struct OverlayVertex {
     color: [f32; 4],
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct CloudVertex {
+    position: [f32; 3],
+    color: [f32; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct CloudUniform {
+    view_proj: [[f32; 4]; 4],
+    offset: [f32; 4],
+    color: [f32; 4],
+}
+
+struct CloudBuffers {
+    vertex_buffer: wgpu::Buffer,
+    vertex_count: u32,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum BatchKey {
+    Player,
+    Entity { texture: String },
+}
+
+struct GpuModelBuffers {
+    vertex_buffer: wgpu::Buffer,
+    capacity: usize,
+    vertex_count: u32,
+}
+
+struct PlayerRuntime {
+    slim: bool,
+    walk: WalkCycle,
+    displayed_yaw: f32,
+}
+
+impl Default for PlayerRuntime {
+    fn default() -> Self {
+        Self {
+            slim: false,
+            walk: WalkCycle::new(),
+            displayed_yaw: 0.0,
+        }
+    }
+}
+
+struct MobMarker {
+    kind: String,
+    name: String,
+    category: MobCategory,
+    health: f32,
+    max_health: f32,
+    distance: f32,
+    height: f32,
+    yaw: f32,
+    head_yaw: f32,
+    pitch: f32,
+    is_baby: bool,
+    tint: Option<u32>,
+    target: Vec3,
+    position: Vec3,
+    walk: WalkCycle,
+    displayed_yaw: f32,
+}
+
+#[derive(Clone)]
+pub struct MobLabel {
+    pub name: String,
+    pub category: MobCategory,
+    pub meta: String,
+    pub ndc: Vec2,
+}
+
 pub struct Viewer {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -98,6 +198,9 @@ pub struct Viewer {
     overlay_line_pipeline: wgpu::RenderPipeline,
     overlay_tri_pipeline: wgpu::RenderPipeline,
     overlay_line_always_pipeline: wgpu::RenderPipeline,
+    mob_model_pipeline: wgpu::RenderPipeline,
+    player_model_pipeline: wgpu::RenderPipeline,
+    cloud_pipeline: wgpu::RenderPipeline,
 
     offscreen: Option<Offscreen>,
     white_texture: TextureGpu,
@@ -105,6 +208,18 @@ pub struct Viewer {
     atlas_textures: Option<HashMap<String, UvRect>>,
     fluid_frames: HashMap<u8, Vec<TextureGpu>>,
     atlas_unavailable: bool,
+    player_skin_texture: Option<TextureGpu>,
+    player_skin_key: Option<String>,
+    entity_textures: HashMap<String, TextureGpu>,
+    cloud_uniform_buffer: wgpu::Buffer,
+    cloud_bind_group: wgpu::BindGroup,
+    cloud_buffers: Option<CloudBuffers>,
+    cloud_start: Option<Instant>,
+    model_gpu: HashMap<BatchKey, GpuModelBuffers>,
+    mob_markers: HashMap<i32, MobMarker>,
+    player: PlayerRuntime,
+    bot_yaw: f32,
+    bot_pitch: f32,
 
     block_models: Option<DecodedBlockModels>,
 
@@ -322,6 +437,14 @@ impl Viewer {
             label: Some("overlay_shader"),
             source: wgpu::ShaderSource::Wgsl(OVERLAY_SHADER.into()),
         });
+        let model_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("model_shader"),
+            source: wgpu::ShaderSource::Wgsl(MODEL_SHADER.into()),
+        });
+        let cloud_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("cloud_shader"),
+            source: wgpu::ShaderSource::Wgsl(CLOUD_SHADER.into()),
+        });
 
         let camera_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("camera_layout"),
@@ -388,6 +511,24 @@ impl Viewer {
                 bind_group_layouts: &[&camera_layout],
                 push_constant_ranges: &[],
             });
+        let cloud_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("cloud_layout"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let cloud_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("cloud_pipeline_layout"),
+            bind_group_layouts: &[&cloud_layout],
+            push_constant_ranges: &[],
+        });
 
         let mesh_attrs = [
             wgpu::VertexAttribute {
@@ -427,6 +568,23 @@ impl Viewer {
             array_stride: std::mem::size_of::<OverlayVertex>() as u64,
             step_mode: wgpu::VertexStepMode::Vertex,
             attributes: &overlay_attrs,
+        };
+        let cloud_attrs = [
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x3,
+                offset: 0,
+                shader_location: 0,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x3,
+                offset: 12,
+                shader_location: 1,
+            },
+        ];
+        let cloud_vertex_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<CloudVertex>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &cloud_attrs,
         };
 
         let depth_state = |write: bool, compare: wgpu::CompareFunction| wgpu::DepthStencilState {
@@ -558,6 +716,72 @@ impl Viewer {
             cache: None,
         });
 
+        let make_model_pipeline = |label: &str, entry: &str| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&world_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &model_shader,
+                    entry_point: Some("vs"),
+                    buffers: &[mesh_layout.clone()],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &model_shader,
+                    entry_point: Some(entry),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: OFFSCREEN_FORMAT,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode: Some(wgpu::Face::Back),
+                    ..Default::default()
+                },
+                depth_stencil: Some(depth_state(true, wgpu::CompareFunction::Less)),
+                multisample: wgpu::MultisampleState::default(),
+                multiview: None,
+                cache: None,
+            })
+        };
+        let mob_model_pipeline = make_model_pipeline("mob_model_pipeline", "fs_model");
+        let player_model_pipeline =
+            make_model_pipeline("player_model_pipeline", "fs_model_nofog");
+
+        let cloud_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("cloud_pipeline"),
+            layout: Some(&cloud_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &cloud_shader,
+                entry_point: Some("vs"),
+                buffers: &[cloud_vertex_layout],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &cloud_shader,
+                entry_point: Some("fs"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: OFFSCREEN_FORMAT,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(depth_state(false, wgpu::CompareFunction::Less)),
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
         let make_overlay_pipeline =
             |label: &str, topology: wgpu::PrimitiveTopology, compare: wgpu::CompareFunction| -> wgpu::RenderPipeline {
                 device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -634,6 +858,20 @@ impl Viewer {
                 resource: sky_buffer.as_entire_binding(),
             }],
         });
+        let cloud_uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("cloud_uniform"),
+            size: std::mem::size_of::<CloudUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let cloud_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("cloud_bind_group"),
+            layout: &cloud_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: cloud_uniform_buffer.as_entire_binding(),
+            }],
+        });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("atlas_sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -671,12 +909,27 @@ impl Viewer {
             overlay_line_pipeline,
             overlay_tri_pipeline,
             overlay_line_always_pipeline,
+            mob_model_pipeline,
+            player_model_pipeline,
+            cloud_pipeline,
             offscreen: None,
             white_texture,
             atlas_gpu: None,
             atlas_textures: None,
             fluid_frames: HashMap::new(),
             atlas_unavailable: false,
+            player_skin_texture: None,
+            player_skin_key: None,
+            entity_textures: HashMap::new(),
+            cloud_uniform_buffer,
+            cloud_bind_group,
+            cloud_buffers: None,
+            cloud_start: None,
+            model_gpu: HashMap::new(),
+            mob_markers: HashMap::new(),
+            player: PlayerRuntime::default(),
+            bot_yaw: 0.0,
+            bot_pitch: 0.0,
             block_models: None,
             chunks: HashMap::new(),
             chunk_meshes: HashMap::new(),
@@ -780,6 +1033,7 @@ impl Viewer {
         self.atlas_textures = Some(atlas.textures.clone());
         self.atlas_unavailable = false;
         self.build_fluid_frames(atlas);
+        self.build_clouds(atlas);
         self.rebuild_all_meshes();
     }
 
@@ -805,6 +1059,138 @@ impl Viewer {
         }
     }
 
+    /// Real player skin (the addon sends the PNG the client already has).
+    /// Re-uploads only when the image data URL changes; `None`/`None` drops
+    /// the texture and falls back to the neutral placeholder gray.
+    pub fn set_player_skin(
+        &mut self,
+        key: Option<&str>,
+        model: &str,
+        image: Option<&image::RgbaImage>,
+    ) {
+        self.player.slim = model == "slim";
+        match (key, image) {
+            (Some(key), Some(img)) => {
+                if self.player_skin_key.as_deref() == Some(key) {
+                    return;
+                }
+                let (width, height) = (img.width(), img.height());
+                let mips = generate_mips(img.as_raw(), width, height);
+                let texture = upload_texture(
+                    &self.device,
+                    &self.queue,
+                    &self.texture_layout,
+                    &self.sampler,
+                    "player_skin",
+                    &mips,
+                );
+                self.player_skin_texture = Some(texture);
+                self.player_skin_key = Some(key.to_string());
+            }
+            _ => {
+                if self.player_skin_texture.is_some() || self.player_skin_key.is_some() {
+                    self.player_skin_texture = None;
+                    self.player_skin_key = None;
+                }
+            }
+        }
+    }
+
+    /// Entity textures extracted from the local client jar (keys like
+    /// `entity/cow/cow_temperate.png`). Mob models only draw when both their
+    /// geometry and texture exist; otherwise the projected label remains.
+    pub fn set_entity_textures(&mut self, textures: HashMap<String, image::RgbaImage>) {
+        let mut uploaded = HashMap::new();
+        for (key, img) in textures {
+            let (width, height) = (img.width(), img.height());
+            let mips = generate_mips(img.as_raw(), width, height);
+            let label = format!("entity_{key}");
+            let texture = upload_texture(
+                &self.device,
+                &self.queue,
+                &self.texture_layout,
+                &self.sampler,
+                &label,
+                &mips,
+            );
+            uploaded.insert(key, texture);
+        }
+        self.entity_textures = uploaded;
+    }
+
+    /// Current state of the live mobs around the bot (`entities` snapshot).
+    /// The list is the whole state, not a delta: mobs missing from it lose
+    /// their marker/model here.
+    pub fn set_nearby_mobs(&mut self, mobs: &[NearbyMob]) {
+        let mut seen = HashSet::with_capacity(mobs.len());
+        for mob in mobs {
+            seen.insert(mob.id);
+            let target = Vec3::new(mob.x as f32, mob.y as f32, mob.z as f32);
+            if let Some(marker) = self.mob_markers.get_mut(&mob.id) {
+                marker.kind = mob.kind.clone();
+                marker.name = mob.name.clone();
+                marker.category = mob.category;
+                marker.health = mob.health;
+                marker.max_health = mob.max_health;
+                marker.distance = mob.distance;
+                marker.height = mob.height;
+                marker.yaw = mob.yaw;
+                marker.head_yaw = mob.head_yaw;
+                marker.pitch = mob.pitch;
+                marker.is_baby = mob.is_baby;
+                marker.tint = mob.tint;
+                marker.target = target;
+            } else {
+                self.mob_markers.insert(
+                    mob.id,
+                    MobMarker {
+                        kind: mob.kind.clone(),
+                        name: mob.name.clone(),
+                        category: mob.category,
+                        health: mob.health,
+                        max_health: mob.max_health,
+                        distance: mob.distance,
+                        height: mob.height,
+                        yaw: mob.yaw,
+                        head_yaw: mob.head_yaw,
+                        pitch: mob.pitch,
+                        is_baby: mob.is_baby,
+                        tint: mob.tint,
+                        target,
+                        position: target,
+                        walk: WalkCycle::new(),
+                        displayed_yaw: mob.yaw,
+                    },
+                );
+            }
+        }
+        self.mob_markers.retain(|id, _| seen.contains(id));
+    }
+
+    /// Projected labels for the mobs currently in the viewer state (name,
+    /// distance/health and projected anchor above the hitbox). Drawn by the
+    /// egui frontend; mobs behind the camera are omitted.
+    pub fn mob_labels(&self) -> Vec<MobLabel> {
+        let mut labels = Vec::new();
+        for marker in self.mob_markers.values() {
+            let anchor = marker.position + Vec3::Y * (marker.height + MOB_LABEL_GAP);
+            if let Some(ndc) = self.project_ndc(anchor) {
+                labels.push(MobLabel {
+                    name: marker.name.clone(),
+                    category: marker.category,
+                    meta: format!(
+                        "{} m · {}/{}",
+                        marker.distance.round() as i32,
+                        marker.health.round() as i32,
+                        marker.max_health.round() as i32
+                    ),
+                    ndc,
+                });
+            }
+        }
+        labels
+    }
+
     pub fn set_bot_pose(&mut self, pose: Option<BotPose>) {
         match pose {
             None => {
@@ -812,8 +1198,11 @@ impl Viewer {
                 self.target_bot_pos = None;
                 self.follow_speed = 0.0;
                 self.last_pose_at = None;
+                self.player.walk.reset();
             }
             Some(pose) => {
+                self.bot_yaw = pose.yaw;
+                self.bot_pitch = pose.pitch;
                 let new = Vec3::new(pose.x as f32, pose.y as f32, pose.z as f32);
                 let now = Instant::now();
                 match self.target_bot_pos {
@@ -823,6 +1212,7 @@ impl Viewer {
                         self.camera
                             .reset_framing(new + Vec3::Y * BOT_CAMERA_HEIGHT);
                         self.follow_speed = 0.0;
+                        self.player.walk.reset();
                     }
                     Some(_) => {
                         let current = self.bot_pos.unwrap_or(new);
@@ -834,6 +1224,7 @@ impl Viewer {
                             self.bot_pos = Some(new);
                             self.camera.target += delta;
                             self.follow_speed = 0.0;
+                            self.player.walk.reset();
                         } else {
                             // Constant speed over the real interval between
                             // poses; the frame loop moves model + camera.
@@ -1132,6 +1523,9 @@ impl Viewer {
         self.last_pose_at = None;
         self.target_block = None;
         self.instruction_targets.clear();
+        self.mob_markers.clear();
+        self.model_gpu.clear();
+        self.player.walk.reset();
         self.edits.clear();
         self.selection_a = None;
         self.selection_b = None;
@@ -1386,6 +1780,107 @@ impl Viewer {
         }
     }
 
+    fn build_clouds(&mut self, atlas: &LoadedAtlas) {
+        self.cloud_buffers = None;
+        let Some(clouds) = atlas.clouds.as_ref() else {
+            return;
+        };
+        let width = clouds.width();
+        let height = clouds.height();
+        if width != CLOUD_TEXTURE_PX || height != CLOUD_TEXTURE_PX {
+            return;
+        }
+        let solid: Vec<bool> = clouds
+            .pixels()
+            .map(|pixel| pixel.0[3] >= CLOUD_ALPHA_CUTOFF)
+            .collect();
+        let at = |x: i32, z: i32| -> bool {
+            let wx = x.rem_euclid(width as i32) as u32;
+            let wz = z.rem_euclid(height as i32) as u32;
+            solid[(wz * width + wx) as usize]
+        };
+        let mut vertices: Vec<CloudVertex> = Vec::new();
+        let size = CLOUD_CELL_SIZE;
+        let top = CLOUD_THICKNESS;
+        for z in 0..height {
+            for x in 0..width {
+                if !solid[(z * width + x) as usize] {
+                    continue;
+                }
+                let bx = x as f32 * size;
+                let bz = z as f32 * size;
+                push_cloud_quad(
+                    &mut vertices,
+                    [[bx, top, bz], [bx, top, bz + size], [bx + size, top, bz + size], [bx + size, top, bz]],
+                    CLOUD_SHADE_TOP,
+                );
+                push_cloud_quad(
+                    &mut vertices,
+                    [[bx, 0.0, bz], [bx + size, 0.0, bz], [bx + size, 0.0, bz + size], [bx, 0.0, bz + size]],
+                    CLOUD_SHADE_BOTTOM,
+                );
+                let (xi, zi) = (x as i32, z as i32);
+                if !at(xi, zi - 1) {
+                    push_cloud_quad(
+                        &mut vertices,
+                        [[bx, 0.0, bz], [bx, top, bz], [bx + size, top, bz], [bx + size, 0.0, bz]],
+                        CLOUD_SHADE_NORTH_SOUTH,
+                    );
+                }
+                if !at(xi, zi + 1) {
+                    push_cloud_quad(
+                        &mut vertices,
+                        [
+                            [bx, 0.0, bz + size],
+                            [bx + size, 0.0, bz + size],
+                            [bx + size, top, bz + size],
+                            [bx, top, bz + size],
+                        ],
+                        CLOUD_SHADE_NORTH_SOUTH,
+                    );
+                }
+                if !at(xi - 1, zi) {
+                    push_cloud_quad(
+                        &mut vertices,
+                        [
+                            [bx, 0.0, bz],
+                            [bx, 0.0, bz + size],
+                            [bx, top, bz + size],
+                            [bx, top, bz],
+                        ],
+                        CLOUD_SHADE_EAST_WEST,
+                    );
+                }
+                if !at(xi + 1, zi) {
+                    push_cloud_quad(
+                        &mut vertices,
+                        [
+                            [bx + size, 0.0, bz + size],
+                            [bx + size, 0.0, bz],
+                            [bx + size, top, bz],
+                            [bx + size, top, bz + size],
+                        ],
+                        CLOUD_SHADE_EAST_WEST,
+                    );
+                }
+            }
+        }
+        if vertices.is_empty() {
+            return;
+        }
+        let vertex_buffer = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("cloud_vertices"),
+                contents: bytemuck::cast_slice(&vertices),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+        self.cloud_buffers = Some(CloudBuffers {
+            vertex_buffer,
+            vertex_count: vertices.len() as u32,
+        });
+    }
+
     fn bucket_bind_group(&self, bucket: u8) -> &wgpu::BindGroup {
         if bucket == BUCKET_OPAQUE {
             if let Some(atlas) = &self.atlas_gpu {
@@ -1565,6 +2060,30 @@ impl Viewer {
                 self.animation_frame = self.animation_frame.wrapping_add(1);
             }
         }
+
+        // Interpolate the mob markers toward the latest snapshot (same
+        // exponential follow as the legacy viewer, snap on teleports) and
+        // advance their 20 Hz walk cycles + body yaw.
+        let mob_step = 1.0 - (-MOB_FOLLOW_RATE * dt).exp();
+        for marker in self.mob_markers.values_mut() {
+            if marker.position.distance(marker.target) > MOB_TELEPORT_DISTANCE {
+                marker.position = marker.target;
+            } else {
+                marker.position = marker.position.lerp(marker.target, mob_step);
+            }
+            marker.walk.update(dt, marker.position);
+            let yaw_alpha = 1.0 - (-10.0 * dt).exp();
+            marker.displayed_yaw =
+                models::lerp_angle_deg(marker.displayed_yaw, marker.yaw, yaw_alpha);
+        }
+
+        if let Some(pos) = self.bot_pos {
+            self.player.walk.update(dt, pos);
+            let yaw_alpha = 1.0 - (-12.0 * dt).exp();
+            self.player.displayed_yaw =
+                models::lerp_angle_deg(self.player.displayed_yaw, self.bot_yaw, yaw_alpha);
+        }
+
         self.sweep_chunk_window(now);
     }
 
@@ -1800,6 +2319,113 @@ impl Viewer {
         );
     }
 
+    fn build_model_batches(&self) -> HashMap<BatchKey, Vec<MeshVertex>> {
+        let mut batches: HashMap<BatchKey, Vec<MeshVertex>> = HashMap::new();
+
+        if let Some(pos) = self.bot_pos {
+            let model_id = if self.player.slim {
+                ModelId::PlayerSlim
+            } else {
+                ModelId::PlayerWide
+            };
+            let model = models::compiled_model(model_id);
+            let mut rotations = models::initial_rotations(model);
+            let state = AnimState {
+                walk_position: self.player.walk.position,
+                walk_speed: self.player.walk.speed,
+                head_yaw_deg: 0.0,
+                pitch_deg: 0.0,
+            };
+            models::animate(model, &mut rotations, &state, self.bot_pitch);
+            let root = Mat4::from_translation(pos)
+                * Mat4::from_rotation_y(-self.player.displayed_yaw.to_radians());
+            let tint = if self.player_skin_texture.is_some() {
+                [1.0, 1.0, 1.0]
+            } else {
+                models::linear_tint_hex(COLOR_PLACEHOLDER)
+            };
+            let vertices = batches.entry(BatchKey::Player).or_default();
+            models::append_model(vertices, model, &rotations, root, tint);
+        }
+
+        for marker in self.mob_markers.values() {
+            let Some(spec) = models::resolve_mob(&marker.kind, marker.is_baby, marker.tint.is_some())
+            else {
+                continue;
+            };
+            if !self.entity_textures.contains_key(spec.texture) {
+                continue;
+            }
+            let model = models::compiled_model(spec.model);
+            let mut rotations = models::initial_rotations(model);
+            let state = AnimState {
+                walk_position: marker.walk.position,
+                walk_speed: marker.walk.speed,
+                head_yaw_deg: marker.head_yaw,
+                pitch_deg: marker.pitch,
+            };
+            models::animate(model, &mut rotations, &state, 0.0);
+            let root = Mat4::from_translation(marker.position)
+                * Mat4::from_rotation_y(-marker.displayed_yaw.to_radians())
+                * Mat4::from_scale(Vec3::splat(spec.scale));
+            let vertices = batches
+                .entry(BatchKey::Entity {
+                    texture: spec.texture.to_string(),
+                })
+                .or_default();
+            models::append_model(vertices, model, &rotations, root, [1.0, 1.0, 1.0]);
+
+            if let Some((overlay_model, overlay_texture)) = spec.overlay {
+                if !self.entity_textures.contains_key(overlay_texture) {
+                    continue;
+                }
+                let overlay = models::compiled_model(overlay_model);
+                let mut overlay_rotations = models::initial_rotations(overlay);
+                models::animate(overlay, &mut overlay_rotations, &state, 0.0);
+                let tint = models::linear_tint_hex(marker.tint.unwrap_or(0xffffff));
+                let vertices = batches
+                    .entry(BatchKey::Entity {
+                        texture: overlay_texture.to_string(),
+                    })
+                    .or_default();
+                models::append_model(vertices, overlay, &overlay_rotations, root, tint);
+            }
+        }
+        batches
+    }
+
+    fn upload_model_batches(&mut self, batches: &HashMap<BatchKey, Vec<MeshVertex>>) {
+        self.model_gpu.retain(|key, _| batches.contains_key(key));
+        let device = self.device.clone();
+        let queue = self.queue.clone();
+        for (key, vertices) in batches {
+            if vertices.is_empty() {
+                continue;
+            }
+            let bytes: &[u8] = bytemuck::cast_slice(vertices);
+            let needed = bytes.len();
+            let mut gpu = match self.model_gpu.remove(key) {
+                Some(existing) if existing.capacity >= needed => existing,
+                _ => {
+                    let capacity = needed.next_power_of_two().max(256);
+                    GpuModelBuffers {
+                        vertex_buffer: device.create_buffer(&wgpu::BufferDescriptor {
+                            label: Some("model_vertices"),
+                            size: capacity as u64,
+                            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                            mapped_at_creation: false,
+                        }),
+                        capacity,
+                        vertex_count: 0,
+                    }
+                }
+            };
+            queue.write_buffer(&gpu.vertex_buffer, 0, bytes);
+            gpu.vertex_count = vertices.len() as u32;
+            self.model_gpu.insert(key.clone(), gpu);
+        }
+    }
+
     /// Renders the scene into the offscreen target and returns the egui
     /// texture id of the latest frame (also updates the UI-state timing).
     pub fn frame(&mut self, width_px: u32, height_px: u32, mesh_budget_ms: f32) -> Option<egui::TextureId> {
@@ -1856,6 +2482,56 @@ impl Viewer {
         };
         self.queue
             .write_buffer(&self.sky_buffer, 0, bytemuck::bytes_of(&sky_uniform));
+
+        let model_batches = self.build_model_batches();
+        self.upload_model_batches(&model_batches);
+
+        if self.cloud_buffers.is_some() && self.cloud_start.is_none() {
+            self.cloud_start = Some(now);
+        }
+        let cloud_opacity = if self.cloud_buffers.is_some() {
+            let elapsed = self
+                .cloud_start
+                .map(|start| now.duration_since(start).as_secs_f32())
+                .unwrap_or(0.0);
+            let drift = (elapsed * CLOUD_DRIFT_PER_SECOND) % CLOUD_PERIOD_BLOCKS;
+            let anchor_x = -drift;
+            let anchor_z = -CLOUD_Z_OFFSET;
+            let nearest = |anchor: f32, camera_coord: f32| {
+                anchor
+                    + ((camera_coord - anchor) / CLOUD_PERIOD_BLOCKS).round()
+                        * CLOUD_PERIOD_BLOCKS
+            };
+            let group_x = nearest(anchor_x, camera_position.x);
+            let group_z = nearest(anchor_z, camera_position.z);
+            let fade_top = CLOUD_HEIGHT + CLOUD_THICKNESS + CLOUD_FADE_ABOVE;
+            let fade = ((fade_top - camera_position.y) / (fade_top - CLOUD_HEIGHT))
+                .clamp(0.0, 1.0);
+            let opacity = if fade > 0.02 {
+                CLOUD_ALPHA * fade
+            } else {
+                0.0
+            };
+            let cloud_color = lerp3(CLOUD_NIGHT_COLOR, CLOUD_DAY_COLOR, self.daylight_factor);
+            let cloud_uniform = CloudUniform {
+                view_proj: view_proj.to_cols_array_2d(),
+                offset: [group_x, CLOUD_HEIGHT, group_z, 0.0],
+                color: [
+                    cloud_color[0],
+                    cloud_color[1],
+                    cloud_color[2],
+                    opacity,
+                ],
+            };
+            self.queue.write_buffer(
+                &self.cloud_uniform_buffer,
+                0,
+                bytemuck::bytes_of(&cloud_uniform),
+            );
+            opacity
+        } else {
+            0.0
+        };
 
         let target = self.offscreen.as_ref().unwrap();
         let mut encoder = self
@@ -1936,6 +2612,35 @@ impl Viewer {
                 }
             }
 
+            // Player and mob models (real game geometry + local-jar entity
+            // textures when present; CPU-posed into per-texture batches).
+            pass.set_bind_group(0, &self.camera_bind_group, &[]);
+            for (key, gpu) in &self.model_gpu {
+                if gpu.vertex_count == 0 {
+                    continue;
+                }
+                match key {
+                    BatchKey::Player => {
+                        let bind_group = self
+                            .player_skin_texture
+                            .as_ref()
+                            .map(|texture| &texture.bind_group)
+                            .unwrap_or(&self.white_texture.bind_group);
+                        pass.set_pipeline(&self.player_model_pipeline);
+                        pass.set_bind_group(1, bind_group, &[]);
+                    }
+                    BatchKey::Entity { texture } => {
+                        let Some(entity_texture) = self.entity_textures.get(texture) else {
+                            continue;
+                        };
+                        pass.set_pipeline(&self.mob_model_pipeline);
+                        pass.set_bind_group(1, &entity_texture.bind_group, &[]);
+                    }
+                }
+                pass.set_vertex_buffer(0, gpu.vertex_buffer.slice(..));
+                pass.draw(0..gpu.vertex_count, 0..1);
+            }
+
             // Water (translucent, no depth write).
             pass.set_pipeline(&self.water_pipeline);
             pass.set_bind_group(0, &self.camera_bind_group, &[]);
@@ -1951,6 +2656,17 @@ impl Viewer {
                         );
                         pass.draw_indexed(0..mesh.index_count, 0, 0..1);
                     }
+                }
+            }
+
+            // Vanilla cloud layer (3×3 tiles share one mesh via instance_index;
+            // drift + camera anchor + fade are computed into the cloud uniform).
+            if cloud_opacity > 0.0 {
+                if let Some(clouds) = &self.cloud_buffers {
+                    pass.set_pipeline(&self.cloud_pipeline);
+                    pass.set_bind_group(0, &self.cloud_bind_group, &[]);
+                    pass.set_vertex_buffer(0, clouds.vertex_buffer.slice(..));
+                    pass.draw(0..clouds.vertex_count, 0..9);
                 }
             }
 
@@ -2133,6 +2849,15 @@ fn crop_tile(rgba: &image::RgbaImage, width: u32, height: u32, rect: UvRect) -> 
 }
 
 /* ---------- overlay geometry helpers ---------- */
+
+fn push_cloud_quad(out: &mut Vec<CloudVertex>, corners: [[f32; 3]; 4], shade: f32) {
+    for i in [0usize, 1, 2, 0, 2, 3] {
+        out.push(CloudVertex {
+            position: corners[i],
+            color: [shade, shade, shade],
+        });
+    }
+}
 
 fn upload_overlay_buffer(
     buf: &mut Option<OverlayBuffer>,
@@ -2417,5 +3142,96 @@ fn vs(input: VsIn) -> VsOut {
 @fragment
 fn fs(input: VsOut) -> @location(0) vec4<f32> {
     return input.color;
+}
+"#;
+
+const MODEL_SHADER: &str = r#"
+struct Camera {
+    view_proj: mat4x4<f32>,
+    camera_pos: vec4<f32>,
+    fog_color: vec4<f32>,
+    fog_params: vec4<f32>,
+};
+@group(0) @binding(0) var<uniform> camera: Camera;
+@group(1) @binding(0) var model_tex: texture_2d<f32>;
+@group(1) @binding(1) var model_sampler: sampler;
+
+struct VsIn {
+    @location(0) position: vec3<f32>,
+    @location(1) uv: vec2<f32>,
+    @location(2) color: vec3<f32>,
+};
+struct VsOut {
+    @builtin(position) clip_position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) color: vec3<f32>,
+    @location(2) world_pos: vec3<f32>,
+};
+
+@vertex
+fn vs(input: VsIn) -> VsOut {
+    var out: VsOut;
+    out.clip_position = camera.view_proj * vec4<f32>(input.position, 1.0);
+    out.uv = input.uv;
+    out.color = input.color;
+    out.world_pos = input.position;
+    return out;
+}
+
+@fragment
+fn fs_model(input: VsOut) -> @location(0) vec4<f32> {
+    let tex = textureSample(model_tex, model_sampler, input.uv);
+    if (tex.a < 0.5) {
+        discard;
+    }
+    let base = tex.rgb * input.color;
+    let dist = distance(camera.camera_pos.xyz, input.world_pos);
+    let fog_factor = smoothstep(camera.fog_params.x, camera.fog_params.y, dist);
+    let mixed = mix(base, camera.fog_color.rgb, fog_factor);
+    return vec4<f32>(mixed, 1.0);
+}
+
+@fragment
+fn fs_model_nofog(input: VsOut) -> @location(0) vec4<f32> {
+    let tex = textureSample(model_tex, model_sampler, input.uv);
+    if (tex.a < 0.5) {
+        discard;
+    }
+    return vec4<f32>(tex.rgb * input.color, 1.0);
+}
+"#;
+
+const CLOUD_SHADER: &str = r#"
+struct Cloud {
+    view_proj: mat4x4<f32>,
+    offset: vec4<f32>,
+    color: vec4<f32>,
+};
+@group(0) @binding(0) var<uniform> cloud: Cloud;
+
+struct VsIn {
+    @location(0) position: vec3<f32>,
+    @location(1) color: vec3<f32>,
+};
+struct VsOut {
+    @builtin(position) clip_position: vec4<f32>,
+    @location(0) color: vec3<f32>,
+};
+
+@vertex
+fn vs(input: VsIn, @builtin(instance_index) instance: u32) -> VsOut {
+    let ix = f32(i32(instance % 3u) - 1);
+    let iz = f32(i32(instance / 3u) - 1);
+    let tile = vec3<f32>(ix * 3072.0, 0.0, iz * 3072.0);
+    var out: VsOut;
+    out.clip_position =
+        cloud.view_proj * vec4<f32>(input.position + cloud.offset.xyz + tile, 1.0);
+    out.color = input.color * cloud.color.rgb;
+    return out;
+}
+
+@fragment
+fn fs(input: VsOut) -> @location(0) vec4<f32> {
+    return vec4<f32>(input.color, cloud.color.a);
 }
 "#;

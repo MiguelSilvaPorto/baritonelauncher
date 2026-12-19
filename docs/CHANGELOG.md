@@ -12,6 +12,24 @@ Notable user-facing changes to **Baritone Orchestrator** are documented here. Th
 
 ### Added
 
+- **Nuvens vanilla, modelo real do jogador e mobs no viewer wgpu (etapa 4)**: o renderizador 3D
+  nativo agora desenha a camada de nuvens do jogo a partir do `clouds.png` do jar local (célula
+  12×12×4 blocos, altura 192,33, deriva de 0,6 bloco/s, padrão periódico 3072 em 3×3 tiles, cor
+  branca de dia/azul-escura à noite pelo fator de luz real e fade ao atravessar a camada). O bot
+  deixou o anel genérico e vira o **modelo real do jogador** com a skin enviada pelo addon
+  (`player_skin`, 64×64, variantes wide/slim, camadas de sobreposição, geometria `ModelPart.Cube`,
+  caminhada a 20 Hz e yaw suavizado; sem skin ainda, o modelo fica no cinza neutro — nada de skin
+  inventada). Os mobs suportados ganharam **modelos reais** com as texturas de entidade extraídas
+  do jar local (`get_entity_textures`): zumbi/afogado/husk (com bebê), esqueleto/errante/wither/
+  bogged, creeper, aranha (da caverna em escala 0,7), vaca/bebê/mooshroom, porco/bebê, galinha/bebê
+  e ovelha com a camada de lã tingida pela cor real do `tint` (tosquiada sem sobreposição); as
+  animações e pivôs seguem o `setupAnim` do jogo a 20 Hz com yaw do corpo suavizado e posição
+  interpolada entre snapshots de `entities` (4x/s, teleporte encaixa direto). Cada mob ganhou
+  **rótulo projetado** em PT-BR (nome, distância em metros e vida atual/máxima; hostis com nome/borda
+  no token de perigo), acima da hitbox real, tanto no viewer quanto no editor; tipos sem modelo
+  (aldeões, peixes, bosses...) continuam só no rótulo, nunca com geometria inventada. As texturas
+  de entidade também só são lidas do client jar local e cacheadas fora do git, como o atlas.
+
 - **Editor de schematic no renderizador wgpu (etapa 3)**: o canvas do editor agora usa o mesmo
   renderizador 3D nativo do viewer (sem WebGL/segundo contexto) com as três ferramentas reais —
   **Selecionar** (dois cliques ou arrasto marcam a região canto A→B, com caixa âmbar sempre visível

@@ -1,6 +1,7 @@
 mod app;
 mod block_models;
 mod mesher;
+mod models;
 mod palette;
 mod renderer;
 mod theme;

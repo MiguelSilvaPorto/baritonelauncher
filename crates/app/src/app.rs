@@ -169,6 +169,7 @@ pub struct App {
     pub palette_blocks: Vec<String>,
     pub palette_icons: HashMap<String, Option<egui::TextureHandle>>,
     pub skin_texture: Option<(String, egui::TextureHandle)>,
+    pub skin_decoded: Option<(String, image::RgbaImage)>,
 
     // 3D viewer + chunk streaming / asset loading.
     pub viewer: Option<Viewer>,
@@ -179,6 +180,11 @@ pub struct App {
     pub block_models_loading: bool,
     pub block_models_loaded: bool,
     pub block_models_failed: bool,
+    pub entity_textures_rx:
+        Option<Receiver<Result<HashMap<String, image::RgbaImage>, String>>>,
+    pub entity_textures_loading: bool,
+    pub entity_textures_loaded: bool,
+    pub entity_textures_failed: bool,
     pub framed_offline: bool,
     pub target_radius: String,
     pub target_style: StyleChoice,
@@ -251,6 +257,7 @@ impl App {
             palette_blocks: Vec::new(),
             palette_icons: HashMap::new(),
             skin_texture: None,
+            skin_decoded: None,
             viewer,
             chunk_req_tx,
             chunk_res_rx,
@@ -259,6 +266,10 @@ impl App {
             block_models_loading: false,
             block_models_loaded: false,
             block_models_failed: false,
+            entity_textures_rx: None,
+            entity_textures_loading: false,
+            entity_textures_loaded: false,
+            entity_textures_failed: false,
             framed_offline: false,
             target_radius: String::new(),
             target_style: StyleChoice::Auto,
@@ -462,9 +473,11 @@ impl App {
                 self.atlas_failed = None;
             }
             self.block_models_failed = false;
+            self.entity_textures_failed = false;
         }
         self.maybe_start_atlas_load();
         self.maybe_start_block_models_load();
+        self.maybe_start_entity_textures_load();
         self.request_chunks();
     }
 
@@ -548,6 +561,41 @@ impl App {
         });
     }
 
+    fn maybe_start_entity_textures_load(&mut self) {
+        if self.entity_textures_loaded
+            || self.entity_textures_loading
+            || self.entity_textures_failed
+            || self.entity_textures_rx.is_some()
+        {
+            return;
+        }
+        if self.viewer.is_none() || self.core.mc_version().is_none() {
+            return;
+        }
+        if !self.status.connected && self.world.chunks_explored == 0 {
+            return;
+        }
+        let core = self.core.clone();
+        let (tx, rx) = mpsc::channel();
+        self.entity_textures_rx = Some(rx);
+        self.entity_textures_loading = true;
+        std::thread::spawn(move || {
+            let result = core.get_entity_textures().map(|textures| {
+                let mut decoded = HashMap::new();
+                for (key, url) in textures {
+                    match palette::decode_data_url_png(&url) {
+                        Ok(img) => {
+                            decoded.insert(key, img);
+                        }
+                        Err(err) => eprintln!("[mobs] textura de entidade {key} inválida: {err}"),
+                    }
+                }
+                decoded
+            });
+            let _ = tx.send(result);
+        });
+    }
+
     pub fn sync_textures(&mut self, ctx: &egui::Context) {
         if let Some(skin) = self.skin.clone() {
             let needs = self
@@ -563,7 +611,20 @@ impl App {
                         egui::TextureOptions::NEAREST,
                     );
                     self.skin_texture = Some((skin.image_data_url.clone(), handle));
+                    self.skin_decoded = Some((skin.image_data_url.clone(), img));
                 }
+            }
+            if let Some((url, img)) = self.skin_decoded.as_ref() {
+                if url == &skin.image_data_url {
+                    if let Some(viewer) = self.viewer.as_mut() {
+                        viewer.set_player_skin(Some(url), &skin.model, Some(img));
+                    }
+                }
+            }
+        } else {
+            self.skin_decoded = None;
+            if let Some(viewer) = self.viewer.as_mut() {
+                viewer.set_player_skin(None, "wide", None);
             }
         }
     }
@@ -656,6 +717,30 @@ impl App {
                 }
             }
         }
+        if let Some(rx) = &self.entity_textures_rx {
+            match rx.try_recv() {
+                Ok(Ok(textures)) => {
+                    self.entity_textures_rx = None;
+                    self.entity_textures_loading = false;
+                    if let Some(viewer) = self.viewer.as_mut() {
+                        viewer.set_entity_textures(textures);
+                    }
+                    self.entity_textures_loaded = true;
+                }
+                Ok(Err(err)) => {
+                    self.entity_textures_rx = None;
+                    self.entity_textures_loading = false;
+                    eprintln!("[mobs] falha ao carregar as texturas de entidade: {err}");
+                    self.entity_textures_failed = true;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.entity_textures_rx = None;
+                    self.entity_textures_loading = false;
+                    self.entity_textures_failed = true;
+                }
+            }
+        }
         self.sync_textures(ctx);
         if let Some(until) = self.config_status_until {
             if Instant::now() >= until {
@@ -670,8 +755,10 @@ impl App {
         self.next_pose_at = now + self.pose_interval();
         let pose = self.core.bot_pose();
         self.last_bot_pose = pose;
+        let mobs = self.core.nearby_mobs();
         if let Some(viewer) = self.viewer.as_mut() {
             viewer.set_bot_pose(pose);
+            viewer.set_nearby_mobs(mobs.as_ref().map(|s| s.mobs.as_slice()).unwrap_or(&[]));
         }
         if let Some(until) = self.config_status_until {
             if Instant::now() >= until {

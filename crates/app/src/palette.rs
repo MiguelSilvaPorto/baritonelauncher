@@ -15,8 +15,7 @@ pub struct LoadedAtlas {
     pub textures: HashMap<String, UvRect>,
     #[allow(dead_code)]
     pub image_handle: TextureHandle,
-    #[allow(dead_code)]
-    pub cloud_handle: Option<TextureHandle>,
+    pub clouds: Option<image::RgbaImage>,
 }
 
 pub fn decode_data_url_png(data_url: &str) -> Result<image::RgbaImage, String> {
@@ -46,20 +45,15 @@ impl LoadedAtlas {
             color_image_from_rgba(&rgba),
             TextureOptions::NEAREST,
         );
-        let cloud_handle = atlas.cloud_data_url.as_deref().and_then(|url| {
-            decode_data_url_png(url).ok().map(|clouds| {
-                ctx.load_texture(
-                    "cloud_texture",
-                    color_image_from_rgba(&clouds),
-                    TextureOptions::NEAREST,
-                )
-            })
-        });
+        let clouds = atlas
+            .cloud_data_url
+            .as_deref()
+            .and_then(|url| decode_data_url_png(url).ok());
         Ok(Self {
             rgba,
             textures: atlas.textures,
             image_handle,
-            cloud_handle,
+            clouds,
         })
     }
 }

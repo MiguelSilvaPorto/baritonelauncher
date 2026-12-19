@@ -16,17 +16,21 @@ quê, quando e em que ordem. Ver [`docs/SPEC.md`](docs/SPEC.md) para a especific
 arquitetura e [`docs/CHANGELOG.md`](docs/CHANGELOG.md) para o histórico de mudanças; o índice da
 documentação (com as referências externas oficiais) está em [`docs/README.md`](docs/README.md).
 
-> **Status: app 100% Rust — etapa 3 (backend + viewer 3D wgpu + editor de schematic reais).** O novo app nativo já
-> compila e roda só com Cargo (`cargo run -p baritone-orchestrator`): shell/rail, HUD de vitais,
-> painel de mobs, fila executando `travel_to`/`explore` de verdade, armazém, Config persistida, aba
-> Jogar (CurseForge/Java/instâncias/mundos/abrir/prévia) e a paleta com os ícones reais do atlas do
-> client jar local. O **viewer 3D agora é nativo em `wgpu`**: chunks reais com texturas do jar
-> local, modelos de bloco assados, luz/tints de bioma, água/lava animadas, céu com ciclo dia/noite,
-> névoa, câmera orbit/pan/zoom/voo, clique no terreno com popup que enfileira "Ir para"/"Explorar
-> daqui" e marcadores das instruções; o **editor de schematic** usa o mesmo renderizador wgpu com
-> ferramentas Selecionar/Colocar/Quebrar, região por dois cliques ou arrasto, ghosts âmbar, hover
-> teal e Aplicar que gera Mine/Build na fila. Ainda faltam nuvens e os modelos do jogador/mobs
-> (hoje anel/label e painel de mobs). O
+> **Status: app 100% Rust — etapa 4 (backend + viewer 3D wgpu + editor + nuvens/modelos reais).** O
+> novo app nativo já compila e roda só com Cargo (`cargo run -p baritone-orchestrator`): shell/rail,
+> HUD de vitais, painel de mobs, fila executando `travel_to`/`explore` de verdade, armazém, Config
+> persistida, aba Jogar (CurseForge/Java/instâncias/mundos/abrir/prévia) e a paleta com os ícones
+> reais do atlas do client jar local. O **viewer 3D é nativo em `wgpu`**: chunks reais com texturas
+> do jar local, modelos de bloco assados, luz/tints de bioma, água/lava animadas, céu com ciclo
+> dia/noite, **nuvens vanilla** (padrão 12×12×4 do `clouds.png`, deriva/altura/cor dia-noite e fade
+> ao atravessar a camada), névoa, câmera orbit/pan/zoom/voo, clique no terreno com popup que
+> enfileira "Ir para"/"Explorar daqui", marcadores das instruções, **modelo real do jogador** com a
+> skin enviada pelo addon (wide/slim, camadas de sobreposição e caminhada) e **modelos reais dos
+> mobs suportados** (zumbi/bebê, esqueleto, creeper, aranha, vaca/bebê, porco/bebê, ovelha com lã
+> tingida pela cor real, galinha/bebê) com animação e rótulos projetados (hostil em vermelho); o
+> **editor de schematic** usa o mesmo renderizador wgpu com ferramentas Selecionar/Colocar/Quebrar,
+> região por dois cliques ou arrasto, ghosts âmbar, hover teal e Aplicar que gera Mine/Build na
+> fila. Falta só a limpeza final (remover o frontend TypeScript/Tauri legado e atualizar docs). O
 > frontend TypeScript/Vite/Three.js e a casca Tauri antigos continuam no repositório **só como
 > referência** dessa portagem e serão removidos no fim — o app novo não depende de `npm`/`node`. Ver
 > "O que falta" abaixo.
@@ -48,8 +52,8 @@ Addon Java (mod-addon/ — NeoForge, real)                    App Rust nativo (c
                          em voxels; recebe instruções/cancelamento — baú ainda não trafega
 ```
 O frontend nativo fica em `crates/app/src/` (`app.rs`, `views.rs`, `theme.rs`, `palette.rs`,
-`renderer.rs`, `mesher.rs`, `block_models.rs`); o viewer 3D e o editor já renderizam
-terreno/fluidos/modelos/ghosts/seleção em wgpu; faltam nuvens e os modelos de jogador/mobs.
+`renderer.rs`, `mesher.rs`, `block_models.rs`, `models.rs`); o viewer 3D e o editor já renderizam
+terreno/fluidos/modelos de bloco, nuvens, modelo do jogador e mobs, além de ghosts/seleção em wgpu.
 
 ## Identidade visual
 
@@ -87,12 +91,10 @@ No Linux, se o ícone não aparecer na barra de tarefas em modo dev, rode
 
 ## O que falta (honesto, sem maquiar)
 
-- **Nuvens e modelos do jogador/mobs em `wgpu` (etapa 4)** — o viewer e o editor já renderizam
-  todo o terreno/edição em wgpu (chunks, luz, tints, modelos de bloco, fluidos animados, céu,
-  dia/noite, névoa, câmera, picking, alvo/fila, seleção, ghosts e diff → fila), mas ainda faltam as
-  nuvens reais do jar e os modelos do jogador (skin real) e dos mobs (hoje anel/label do bot e
-  painel/labels de mobs). O código Three.js legado em `src/` fica como referência até essa etapa e
-  é removido junto com `src-tauri/`/`package.json` no fim.
+- **Limpeza final (etapa 5)** — o viewer/editor já tem paridade funcional em Rust puro (`wgpu`,
+  modelos reais de jogador/mobs, nuvens, etc.), mas o código Three.js/Tauri legado em `src/`/
+  `src-tauri/`/`index.html`/`package.json` e a documentação que ainda descreve essa casca antiga
+  precisam ser removidos/atualizados no fim.
 - **Baús e instruções além de `travel_to`/`explore`** — o addon já manda o chunk inteiro
   (`chunk_voxels`) e a fila já executa de verdade pelo canal reverso (o app manda `instruction`/
   `cancel` e recebe `instruction_status` com status e progresso); `StorageIndex` continua vazio (sem
@@ -101,9 +103,12 @@ No Linux, se o ícone não aparecer na barra de tarefas em modo dev, rode
   já existe (o addon varre as criaturas ao redor e manda `entities`; o viewer identifica cada uma),
   mas nenhuma decisão de lutar/fugir/levantar escudo, e crafting/fundição continuam só descritos em
   `docs/SPEC.md`.
-- **Modelos 3D reais dos mobs** — o viewer identifica cada mob com um marcador (nome/categoria/
-  distância/vida), não com o modelo de entidade do jogo; o pipeline de modelo/UV/animação por tipo de
-  entidade ainda não existe (o atlas atual cobre só texturas de bloco).
+- **Modelos de mobs limitados aos tipos suportados** — o viewer desenha os modelos reais de zumbi
+  (afogado/husk e bebê), esqueleto (errante/wither/bogged), creeper, aranha (aranha da caverna em
+  escala 0,7), vaca (bebê/mooshroom), porco (bebê), ovelha (lã tingida pela cor real; tosquiada sem
+  sobreposição) e galinha (bebê) — com animação de caminhada e rótulos projetados; qualquer outra
+  criatura (aldeões, peixes, cavalos, bosses...) fica só no rótulo, e ainda não há camada de
+  equipamento/item na mão. As texturas vêm do jar local extraídas por `get_entity_textures`.
 - **Terreno real com bloco real por posição** (greedy meshing, heightmap) — o viewer 3D
   (`src/viewer3d.ts`, Three.js/WebGL) renderiza os voxels reais do `chunk_voxels` em coordenadas
   reais, com uma textura por face extraída do jar local (`src-tauri/src/texture_atlas.rs`), tint de
